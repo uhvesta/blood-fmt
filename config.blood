@@ -10,14 +10,14 @@ pub struct Config {
     pub indent_width: u64 = 4
     /// Maximum consecutive blank lines preserved between items/statements (default: 1).
     pub max_blank_lines: u64 = 1
-    /// Always expand semicolon-chained statements inside blocks onto separate vertical lines.
-    pub expand_semicolons: bool = true
-    /// Expand inline multi-branch `if`/`else if`/`else` chains and statement `if` blocks vertically.
-    pub expand_multi_branch_if: bool = true
     /// Minimum field count at which struct literals always expand vertically (0 disables count cap).
     pub struct_lit_multiline_fields: u64 = 3
     /// Minimum member count at which `struct`/`enum` declarations expand vertically.
     pub decl_multiline_members: u64 = 2
+    /// Always expand semicolon-chained statements inside blocks onto separate vertical lines.
+    pub expand_semicolons: bool = true
+    /// Expand inline multi-branch `if`/`else if`/`else` chains and statement `if` blocks vertically.
+    pub expand_multi_branch_if: bool = true
     /// Strip legacy trailing semicolons (e.g. `namespace foo;` -> `namespace foo`, per Blood style guide).
     pub strip_semicolons: bool = true
     /// Emit trailing commas in multiline parenthesized and bracketed lists.
@@ -26,48 +26,6 @@ pub struct Config {
 
 pub fn Config.default() -> Config {
     Config {}
-}
-
-/// Applies one parsed key/value option to `cfg`. Returns `false` on invalid value.
-priv fn apply_config_kv(mut cfg: Config, key: view str, val: view str) -> bool {
-    if key == "max_width" {
-        let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
-        if n < 40 || n > 400 {
-            return false
-        }
-        cfg.max_width = n
-    } else if key == "indent_width" {
-        let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
-        if n < 1 || n > 8 {
-            return false
-        }
-        cfg.indent_width = n
-    } else if key == "max_blank_lines" {
-        let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
-        if n > 4 {
-            return false
-        }
-        cfg.max_blank_lines = n
-    } else if key == "expand_semicolons" {
-        let .Some(b) = parse_toml_bool(val) else { return false }
-        cfg.expand_semicolons = b
-    } else if key == "expand_multi_branch_if" {
-        let .Some(b) = parse_toml_bool(val) else { return false }
-        cfg.expand_multi_branch_if = b
-    } else if key == "struct_lit_multiline_fields" {
-        let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
-        cfg.struct_lit_multiline_fields = n
-    } else if key == "decl_multiline_members" {
-        let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
-        cfg.decl_multiline_members = n
-    } else if key == "strip_semicolons" {
-        let .Some(b) = parse_toml_bool(val) else { return false }
-        cfg.strip_semicolons = b
-    } else if key == "trailing_comma" {
-        let .Some(b) = parse_toml_bool(val) else { return false }
-        cfg.trailing_comma = b
-    }
-    true
 }
 
 priv fn parse_toml_bool(val: view str) -> Option<bool> {
@@ -80,7 +38,56 @@ priv fn parse_toml_bool(val: view str) -> Option<bool> {
     }
 }
 
-/// Strips an inline `# ...` TOML comment outside quotes and trims whitespace.
+priv fn apply_bool_kv(mut cfg: Config, key: view str, val: view str) -> bool {
+    let .Some(b) = parse_toml_bool(val) else { return false }
+    match key {
+        "expand_semicolons" => cfg.expand_semicolons = b
+        "expand_multi_branch_if" => cfg.expand_multi_branch_if = b
+        "strip_semicolons" => cfg.strip_semicolons = b
+        "trailing_comma" => cfg.trailing_comma = b
+        _ => {}
+    }
+    true
+}
+
+priv fn apply_u64_kv(mut cfg: Config, key: view str, val: view str) -> bool {
+    let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
+    match key {
+        "max_width" => {
+            if n < 40 || n > 400 {
+                return false
+            }
+            cfg.max_width = n
+        }
+        "indent_width" => {
+            if n < 1 || n > 8 {
+                return false
+            }
+            cfg.indent_width = n
+        }
+        "max_blank_lines" => {
+            if n > 4 {
+                return false
+            }
+            cfg.max_blank_lines = n
+        }
+        "struct_lit_multiline_fields" => cfg.struct_lit_multiline_fields = n
+        "decl_multiline_members" => cfg.decl_multiline_members = n
+        _ => {}
+    }
+    true
+}
+
+priv fn apply_config_kv(mut cfg: Config, key: view str, val: view str) -> bool {
+    match key {
+        "expand_semicolons" | "expand_multi_branch_if" | "strip_semicolons" | "trailing_comma" => {
+            apply_bool_kv(mut cfg, key, val)
+        }
+        _ => apply_u64_kv(mut cfg, key, val)
+    }
+}
+
+/// Strips an inline `# ...` TOML comment outside quotes.
 priv fn strip_toml_comment(line: view str) -> view str from { line } {
     let bytes: [u8] = line
     let n = bytes.len()
@@ -103,22 +110,17 @@ priv fn strip_toml_comment(line: view str) -> view str from { line } {
 }
 
 /// Parses a `blood-fmt.toml` config string on top of `Config.default()`.
-/// Supports flat `key = value` pairs, `[format]`/`[blood-fmt]` section headers, and `#` comments.
 pub fn Config.from_toml(text: str) -> Result<Config, str> {
     let cfg = Config.default()
     let line_no: u64 = 0
     for raw_line in text.lines() {
         line_no += 1
         let clean = strip_toml_comment(raw_line).trim()
-        if clean.is_empty() {
+        if clean.is_empty() || (clean.starts_with("[") && clean.ends_with("]")) {
             continue
         }
-        if clean.starts_with("[") && clean.ends_with("]") {
-            continue
-        }
-        let eq = match (try clean.find("=")).ok() {
-            .Some(pos) => pos
-            .None => return .Err("line $line_no: expected `key = value`")
+        let .Some(eq) = (try clean.find("=")).ok() else {
+            return .Err("line $line_no: expected `key = value`")
         }
         let key = clean[0..eq].trim()
         let val = clean[eq + 1..clean.len()].trim()
@@ -132,45 +134,39 @@ pub fn Config.from_toml(text: str) -> Result<Config, str> {
     .Ok(cfg)
 }
 
+priv fn json_u64_in(c: std.json.Cursor, key: str, lo: u64, hi: u64, fallback: u64) -> u64 fails { std.json.Bad } {
+    let .Some(v) = (try c.field(key)).ok() else { return fallback }
+    let n = v.as_u64()?
+    if n >= lo && n <= hi {
+        n
+    } else {
+        fallback
+    }
+}
+
+priv fn json_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool fails { std.json.Bad } {
+    let .Some(v) = (try c.field(key)).ok() else { return fallback }
+    v.as_bool()?
+}
+
 /// Parses a `blood-fmt.json` config string on top of `Config.default()`.
 pub fn Config.from_json(text: str) -> Config fails { std.json.Bad } {
     let cfg = Config.default()
     let c = std.json.Cursor.new(text)
-    if (try c.field("max_width")).ok() is .Some(v) {
-        let n = v.as_u64()?
-        if n >= 40 && n <= 400 {
-            cfg.max_width = n
-        }
-    }
-    if (try c.field("indent_width")).ok() is .Some(v) {
-        let n = v.as_u64()?
-        if n >= 1 && n <= 8 {
-            cfg.indent_width = n
-        }
-    }
-    if (try c.field("max_blank_lines")).ok() is .Some(v) {
-        let n = v.as_u64()?
-        if n <= 4 {
-            cfg.max_blank_lines = n
-        }
-    }
-    if (try c.field("expand_semicolons")).ok() is .Some(v) {
-        cfg.expand_semicolons = v.as_bool()?
-    }
-    if (try c.field("expand_multi_branch_if")).ok() is .Some(v) {
-        cfg.expand_multi_branch_if = v.as_bool()?
-    }
-    if (try c.field("struct_lit_multiline_fields")).ok() is .Some(v) {
-        cfg.struct_lit_multiline_fields = v.as_u64()?
-    }
-    if (try c.field("decl_multiline_members")).ok() is .Some(v) {
-        cfg.decl_multiline_members = v.as_u64()?
-    }
-    if (try c.field("strip_semicolons")).ok() is .Some(v) {
-        cfg.strip_semicolons = v.as_bool()?
-    }
-    if (try c.field("trailing_comma")).ok() is .Some(v) {
-        cfg.trailing_comma = v.as_bool()?
-    }
+    cfg.max_width = json_u64_in(c, "max_width", 40, 400, cfg.max_width)?
+    cfg.indent_width = json_u64_in(c, "indent_width", 1, 8, cfg.indent_width)?
+    cfg.max_blank_lines = json_u64_in(c, "max_blank_lines", 0, 4, cfg.max_blank_lines)?
+    cfg.struct_lit_multiline_fields = json_u64_in(
+        c,
+        "struct_lit_multiline_fields",
+        0,
+        1000,
+        cfg.struct_lit_multiline_fields,
+    )?
+    cfg.decl_multiline_members = json_u64_in(c, "decl_multiline_members", 0, 1000, cfg.decl_multiline_members)?
+    cfg.expand_semicolons = json_bool(c, "expand_semicolons", cfg.expand_semicolons)?
+    cfg.expand_multi_branch_if = json_bool(c, "expand_multi_branch_if", cfg.expand_multi_branch_if)?
+    cfg.strip_semicolons = json_bool(c, "strip_semicolons", cfg.strip_semicolons)?
+    cfg.trailing_comma = json_bool(c, "trailing_comma", cfg.trailing_comma)?
     cfg
 }

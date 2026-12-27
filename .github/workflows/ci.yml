@@ -35,4 +35,4 @@ jobs:
         uses: uhvesta/centrifuge@main
         with:
           args: --summary .
-          fail-on-warnings: false
+          fail-on-warnings: true
