@@ -1,0 +1,78 @@
+name: blood-fmt
+description: Build, cache, and run blood-fmt (vertical-first Blood code formatter) in GitHub Actions.
+inputs:
+  mode:
+    description: "Check mode: `check` (lists unformatted files) or `diff` (prints unified diff)."
+    required: false
+    default: check
+  paths:
+    description: "Space-separated files or directories to format-check."
+    required: false
+    default: .
+  args:
+    description: "Additional CLI flags forwarded to blood-fmt (e.g. `--max-width 100`)."
+    required: false
+    default: ''
+  fail-on-diff:
+    description: "Whether to fail the workflow step when formatting changes are needed (`true` or `false`)."
+    required: false
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Compute blood-fmt cache key
+      id: key
+      shell: bash
+      run: |
+        set -euo pipefail
+        blood_ver=$(blood --version | awk '{print $2}')
+        action_sha=$(git -C "${{ github.action_path }}" rev-parse HEAD 2>/dev/null || echo "local")
+        echo "cache_key=blood-fmt-v1-${{ runner.os }}-${blood_ver}-${action_sha}" >> "$GITHUB_OUTPUT"
+
+    - name: Cache blood-fmt binary
+      id: cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ~/.cache/blood-fmt-bin
+        key: ${{ steps.key.outputs.cache_key }}
+
+    - name: Build blood-fmt
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.cache/blood-fmt-bin"
+        (cd "${{ github.action_path }}" && blood build --dev -o "$HOME/.cache/blood-fmt-bin/blood-fmt")
+
+    - name: Run blood-fmt
+      shell: bash
+      env:
+        FMT_MODE: ${{ inputs.mode }}
+        FMT_PATHS: ${{ inputs.paths }}
+        FMT_ARGS: ${{ inputs.args }}
+        FAIL_ON_DIFF: ${{ inputs.fail-on-diff }}
+      run: |
+        set -euo pipefail
+        flag="--check"
+        if [ "$FMT_MODE" = "diff" ]; then
+          flag="--diff"
+        fi
+        set +e
+        # shellcheck disable=SC2086
+        output=$("$HOME/.cache/blood-fmt-bin/blood-fmt" "$flag" $FMT_ARGS $FMT_PATHS 2>&1)
+        rc=$?
+        set -e
+        if [ -n "$output" ]; then
+          printf '%s\n' "$output"
+        fi
+        if [ "$rc" -ne 0 ] && [ "$FAIL_ON_DIFF" = "true" ]; then
+          exit "$rc"
+        fi
+        if [ "$rc" -ne 0 ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          {
+            echo "### blood-fmt ($FMT_MODE)"
+            echo '```diff'
+            printf '%s\n' "$output" | head -n 120
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-test-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af
+      - name: Check
+        run: blood check
+      - name: Test
+        run: blood test
+      - name: Blood lint
+        run: blood lint
+      - name: Build binary
+        run: blood build --dev -o build/blood-fmt
+      - name: Smoke test CLI & self-format check
+        run: |
+          ./build/blood-fmt --version
+          ./build/blood-fmt --check .
+      - name: Centrifuge complexity & layout summary
+        uses: uhvesta/centrifuge@main
+        with:
+          args: --summary .
+          fail-on-warnings: false

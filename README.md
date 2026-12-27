@@ -63,6 +63,18 @@ let matrix = [1, 0, 0,  0, 1, 0,  0, 0, 1]
 // blood-fmt: on
 ```
 
+## GitHub Action
+
+Use `uhvesta/blood-fmt` directly in any Blood repository's CI workflow (after `setup-blood`):
+
+```yaml
+- uses: uhvesta/blood-fmt@main
+  with:
+    mode: check          # check | diff
+    paths: .
+    fail-on-diff: true   # set false for advisory diff reports in step summary
+```
+
 ## Testing
 
 ```sh

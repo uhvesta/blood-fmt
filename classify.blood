@@ -42,7 +42,11 @@ pub fn analyze(src: str, tokens: [Token]) -> LayoutInfo {
         }
         i += 1
     }
-    LayoutInfo { pair, is_generic_angle, brace_kind }
+    LayoutInfo {
+        pair
+        is_generic_angle
+        brace_kind
+    }
 }
 
 /// Matches every `(`, `[`, `{` with its closing delimiter in O(N).
@@ -120,12 +124,7 @@ priv fn is_non_generic_kw(word: view str) -> bool {
 
 /// Returns whether `word` is an item keyword whose header can take `<T>`.
 priv fn is_decl_generic_kw(word: view str) -> bool {
-    word == "impl"
-        || word == "fn"
-        || word == "struct"
-        || word == "enum"
-        || word == "trait"
-        || word == "type"
+    word == "impl" || word == "fn" || word == "struct" || word == "enum" || word == "trait" || word == "type"
 }
 
 /// Scans forward from a `<` at `open` to find a balanced generic `>` if every inner token is
@@ -185,8 +184,7 @@ priv fn compute_generic_angles(src: str, tokens: [Token], pair: [u64]) -> Vec<bo
             let prev = prev_code(tokens, i)
             if prev != NO_PAIR && tokens[prev].kind is .Ident {
                 let pw = tokens[prev].text(src)
-                let allowed_prev = !is_non_generic_kw(pw)
-                    && (!tokens[i].space_before || is_decl_generic_kw(pw))
+                let allowed_prev = !is_non_generic_kw(pw) && (!tokens[i].space_before || is_decl_generic_kw(pw))
                 if allowed_prev {
                     let close = find_generic_close(src, tokens, pair, i)
                     if close != NO_PAIR {
@@ -212,7 +210,14 @@ priv fn is_valid_after_generic(src: str, tok: Token) -> bool {
         .LParen | .RParen | .LBrace | .RBrace | .RBracket | .Comma | .Semi | .Colon | .Dot | .Eq | .Gt | .Arrow | .Question | .Plus => true
         .Ident => {
             let w = tok.text(src)
-            w == "from" || w == "needs" || w == "fails" || w == "where" || w == "requires" || w == "ensures" || w == "is" || w == "else"
+            w == "from"
+                || w == "needs"
+                || w == "fails"
+                || w == "where"
+                || w == "requires"
+                || w == "ensures"
+                || w == "is"
+                || w == "else"
         }
         _ => false
     }
@@ -290,7 +295,16 @@ priv fn header_keyword_for_brace(
         if w == "provide" {
             return "provide_set"
         }
-        if w == "else" || w == "loop" || w == "try" || w == "catch" || w == "scope" || w == "fork" || w == "race" || w == "race_ok" || w == "all" || w == "quote" {
+        if w == "else"
+            || w == "loop"
+            || w == "try"
+            || w == "catch"
+            || w == "scope"
+            || w == "fork"
+            || w == "race"
+            || w == "race_ok"
+            || w == "all"
+            || w == "quote" {
             return "block"
         }
     }
@@ -330,7 +344,14 @@ priv fn header_keyword_for_brace(
                 if w == "struct" || w == "enum" || w == "trait" || w == "service" || w == "layer" || w == "impl" {
                     return w.to_owned()
                 }
-                if w == "fn" || w == "test" || w == "if" || w == "while" || w == "for" || w == "loop" || w == "prop" || w == "else" {
+                if w == "fn"
+                    || w == "test"
+                    || w == "if"
+                    || w == "while"
+                    || w == "for"
+                    || w == "loop"
+                    || w == "prop"
+                    || w == "else" {
                     return "block"
                 }
             }
@@ -458,7 +479,19 @@ priv fn brace_is_struct_lit(
         }
         if k is .Ident {
             let w = tok.text(src)
-            if w == "let" || w == "return" || w == "for" || w == "while" || w == "loop" || w == "match" || w == "assert" || w == "defer" || w == "errdefer" || w == "if" || w == "break" || w == "continue" || w == "fail" {
+            if w == "let"
+                || w == "return"
+                || w == "for"
+                || w == "while"
+                || w == "loop"
+                || w == "match"
+                || w == "assert"
+                || w == "defer"
+                || w == "errdefer"
+                || w == "if"
+                || w == "break"
+                || w == "continue"
+                || w == "fail" {
                 return false
             }
             // Bare shorthand field must be followed by `,`, `}`, or newline (not `(` or `.` or `=`).
@@ -802,11 +835,7 @@ priv fn is_unary_prefix(src: str, tokens: [Token], info: LayoutInfo, idx: u64) -
     }
     let pk = tokens[prev].kind
     match pk {
-        .LParen | .LBracket | .LBrace | .Comma | .Semi | .Colon | .Eq | .FatArrow | .Arrow
-        | .DotDot | .DotDotEq | .Plus | .Minus | .Star | .Slash | .Percent
-        | .EqEq | .NotEq | .Lt | .LtEq | .Gt | .GtEq | .AmpAmp | .PipePipe | .QuestionQuestion
-        | .Amp | .Pipe | .Caret | .LtLt | .GtGt | .Bang | .Tilde
-        | .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq | .AmpEq | .PipeEq | .CaretEq | .LtLtEq | .GtGtEq => {
+        .LParen | .LBracket | .LBrace | .Comma | .Semi | .Colon | .Eq | .FatArrow | .Arrow | .DotDot | .DotDotEq | .Plus | .Minus | .Star | .Slash | .Percent | .EqEq | .NotEq | .Lt | .LtEq | .Gt | .GtEq | .AmpAmp | .PipePipe | .QuestionQuestion | .Amp | .Pipe | .Caret | .LtLt | .GtGt | .Bang | .Tilde | .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq | .AmpEq | .PipeEq | .CaretEq | .LtLtEq | .GtGtEq => {
             if pk is .Gt && info.is_generic_angle[prev] {
                 false
             } else {

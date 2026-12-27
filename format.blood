@@ -59,9 +59,7 @@ priv fn compute_forced_vertical_if_chains(
         if tokens[i].kind is .Ident && tokens[i].text(src) == "if" {
             // Skip `else if` here — it is already handled as part of its leading `if`.
             let prev = prev_code(tokens, i)
-            let is_else_if = prev != NO_PAIR
-                && tokens[prev].kind is .Ident
-                && tokens[prev].text(src) == "else"
+            let is_else_if = prev != NO_PAIR && tokens[prev].kind is .Ident && tokens[prev].text(src) == "else"
             if !is_else_if {
                 mark_if_chain(src, tokens, info, cfg, i, mut forced)
             }
@@ -89,12 +87,9 @@ priv fn mark_if_chain(
 
     // Whether this `if` appears as the RHS of `=`, `=>`, `return`, `(`, `[`, `,`, `:`.
     let prev = prev_code(tokens, if_idx)
-    let is_expr_pos = prev != NO_PAIR && (
-        tokens[prev].kind is .Eq | .FatArrow | .LParen | .LBracket | .Comma | .Colon
-        || (tokens[prev].kind is .Ident && (
-            tokens[prev].text(src) == "return" || tokens[prev].text(src) == "break"
-        ))
-    )
+    let is_expr_pos = prev != NO_PAIR
+        && (tokens[prev].kind is .Eq | .FatArrow | .LParen | .LBracket | .Comma | .Colon
+            || (tokens[prev].kind is .Ident && (tokens[prev].text(src) == "return" || tokens[prev].text(src) == "break")))
 
     while cur < n {
         // Find the `{` that opens this branch's body (skipping parenthesized/bracketed parts of condition).
@@ -152,10 +147,7 @@ priv fn mark_if_chain(
         return
     }
     let fw = flat_width(src, tokens, info, if_idx, chain_end)
-    let expand = any_complex
-        || !is_expr_pos
-        || (cfg.expand_multi_branch_if && has_else_if)
-        || fw + 12 > cfg.max_width
+    let expand = any_complex || !is_expr_pos || (cfg.expand_multi_branch_if && has_else_if) || fw + 12 > cfg.max_width
 
     if expand {
         for b in branches {
@@ -232,7 +224,7 @@ priv fn write_blank_line(mut f: Fmt) {
     let len = f.out.len()
     if len >= 2 {
         let view = f.out.view_of()
-        if view[len - 1] == '\n' && view[len - 2] != '\n' {
+        if view [len - 1] == '\n' && view [len - 2] != '\n' {
             f.out.push_byte('\n')
         }
     }
@@ -342,14 +334,7 @@ priv fn is_stmt_boundary(src: str, tokens: [Token], info: LayoutInfo, idx: u64, 
     }
     // Previous token explicitly continues onto the next line.
     let pk = prev.kind
-    if pk is .Eq | .FatArrow | .Arrow | .Comma | .Colon
-        | .AmpAmp | .PipePipe | .QuestionQuestion
-        | .Plus | .Minus | .Star | .Slash | .Percent
-        | .EqEq | .NotEq | .Lt | .LtEq | .Gt | .GtEq
-        | .Amp | .Pipe | .Caret | .LtLt | .GtGt
-        | .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq
-        | .AmpEq | .PipeEq | .CaretEq | .LtLtEq | .GtGtEq
-        | .Dot
+    if pk is .Eq | .FatArrow | .Arrow | .Comma | .Colon | .AmpAmp | .PipePipe | .QuestionQuestion | .Plus | .Minus | .Star | .Slash | .Percent | .EqEq | .NotEq | .Lt | .LtEq | .Gt | .GtEq | .Amp | .Pipe | .Caret | .LtLt | .GtGt | .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq | .AmpEq | .PipeEq | .CaretEq | .LtLtEq | .GtGtEq | .Dot
     {
         if !(pk is .Gt && info.is_generic_angle[prev_idx]) {
             return false
@@ -357,10 +342,7 @@ priv fn is_stmt_boundary(src: str, tokens: [Token], info: LayoutInfo, idx: u64, 
     }
     // Next token explicitly continues the preceding expression/item.
     let ck = tok.kind
-    if ck is .AmpAmp | .PipePipe | .QuestionQuestion
-        | .Plus | .Star | .Slash | .Percent
-        | .EqEq | .NotEq | .LtEq | .GtEq | .Pipe | .Caret | .LtLt | .GtGt
-        | .Arrow | .FatArrow
+    if ck is .AmpAmp | .PipePipe | .QuestionQuestion | .Plus | .Star | .Slash | .Percent | .EqEq | .NotEq | .LtEq | .GtEq | .Pipe | .Caret | .LtLt | .GtGt | .Arrow | .FatArrow
     {
         return false
     }
@@ -378,7 +360,13 @@ priv fn is_stmt_boundary(src: str, tokens: [Token], info: LayoutInfo, idx: u64, 
     }
     if ck is .Ident {
         let w = tok.text(src)
-        if w == "else" || w == "catch" || w == "where" || w == "needs" || w == "fails" || w == "requires" || w == "ensures" {
+        if w == "else"
+            || w == "catch"
+            || w == "where"
+            || w == "needs"
+            || w == "fails"
+            || w == "requires"
+            || w == "ensures" {
             return false
         }
     }
@@ -476,7 +464,18 @@ priv fn stmt_has_decl_kw(src: str, tokens: [Token], lo: u64, hi: u64) -> bool {
     while i < hi {
         if tokens[i].kind is .Ident {
             let w = tokens[i].text(src)
-            if w == "pub" || w == "priv" || w == "fn" || w == "struct" || w == "enum" || w == "trait" || w == "service" || w == "layer" || w == "impl" || w == "const" || w == "type" || w == "test" {
+            if w == "pub"
+                || w == "priv"
+                || w == "fn"
+                || w == "struct"
+                || w == "enum"
+                || w == "trait"
+                || w == "service"
+                || w == "layer"
+                || w == "impl"
+                || w == "const"
+                || w == "type"
+                || w == "test" {
                 return true
             }
         }
@@ -887,10 +886,7 @@ priv fn fmt_brace(mut f: Fmt, open: u64, close: u64) {
         }
         .DeclBody => {
             let members = count_brace_items(f.tokens, f.info.pair, open, close)
-            let expand = has_comments
-                || was_multiline
-                || too_wide
-                || members >= f.cfg.decl_multiline_members
+            let expand = has_comments || was_multiline || too_wide || members >= f.cfg.decl_multiline_members
             if expand {
                 fmt_vertical_decl_body(mut f, open, close)
             } else {
@@ -1275,11 +1271,7 @@ priv fn fmt_closure_brace(
     let body_lo = arrow + 1
     let multi = brace_has_multi_stmts(f.tokens, f.info.pair, arrow, close)
     let has_cf = range_has_control_flow(f.src, f.tokens, arrow, close)
-    let expand = has_comments
-        || was_multiline
-        || too_wide
-        || (f.cfg.expand_semicolons && multi)
-        || has_cf
+    let expand = has_comments || was_multiline || too_wide || (f.cfg.expand_semicolons && multi) || has_cf
 
     write_tok(mut f, open)
     fmt_range(mut f, open + 1, arrow + 1, false)

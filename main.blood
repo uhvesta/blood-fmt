@@ -17,19 +17,7 @@ priv struct CliOpts {
 }
 
 priv fn help_text() -> str {
-    "blood-fmt 0.1.0 — vertical-first code formatter for Blood\n\n"
-        .concat("Usage:\n")
-        .concat("  blood-fmt [OPTIONS] [PATH...]\n\n")
-        .concat("Options:\n")
-        .concat("  --check             Exit 1 if any file would be reformatted (do not write)\n")
-        .concat("  --diff              Print unified diff of changes (do not write)\n")
-        .concat("  --stdout            Write formatted output to stdout instead of modifying files\n")
-        .concat("  --stdin             Read source from stdin and write formatted output to stdout\n")
-        .concat("  --max-width N       Target maximum column width (default: 120)\n")
-        .concat("  --indent N          Spaces per indent level (default: 4)\n")
-        .concat("  --config PATH       Path to blood-fmt.json config file\n")
-        .concat("  -h, --help          Show this help message\n")
-        .concat("  -V, --version       Show version\n")
+    "blood-fmt 0.1.0 — vertical-first code formatter for Blood\n\n".concat("Usage:\n").concat("  blood-fmt [OPTIONS] [PATH...]\n\n").concat("Options:\n").concat("  --check             Exit 1 if any file would be reformatted (do not write)\n").concat("  --diff              Print unified diff of changes (do not write)\n").concat("  --stdout            Write formatted output to stdout instead of modifying files\n").concat("  --stdin             Read source from stdin and write formatted output to stdout\n").concat("  --max-width N       Target maximum column width (default: 120)\n").concat("  --indent N          Spaces per indent level (default: 4)\n").concat("  --config PATH       Path to blood-fmt.json config file\n").concat("  -h, --help          Show this help message\n").concat("  -V, --version       Show version\n")
 }
 
 priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
