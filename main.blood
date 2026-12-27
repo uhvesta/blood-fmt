@@ -17,7 +17,19 @@ priv struct CliOpts {
 }
 
 priv fn help_text() -> str {
-    "blood-fmt 0.1.0 — vertical-first code formatter for Blood\n\n".concat("Usage:\n").concat("  blood-fmt [OPTIONS] [PATH...]\n\n").concat("Options:\n").concat("  --check             Exit 1 if any file would be reformatted (do not write)\n").concat("  --diff              Print unified diff of changes (do not write)\n").concat("  --stdout            Write formatted output to stdout instead of modifying files\n").concat("  --stdin             Read source from stdin and write formatted output to stdout\n").concat("  --max-width N       Target maximum column width (default: 120)\n").concat("  --indent N          Spaces per indent level (default: 4)\n").concat("  --config PATH       Path to blood-fmt.json config file\n").concat("  -h, --help          Show this help message\n").concat("  -V, --version       Show version\n")
+    "blood-fmt 0.1.0 — vertical-first code formatter for Blood\n\n"
+        .concat("Usage:\n")
+        .concat("  blood-fmt [OPTIONS] [PATH...]\n\n")
+        .concat("Options:\n")
+        .concat("  --check             Exit 1 if any file would be reformatted (do not write)\n")
+        .concat("  --diff              Print unified diff of changes (do not write)\n")
+        .concat("  --stdout            Write formatted output to stdout instead of modifying files\n")
+        .concat("  --stdin             Read source from stdin and write formatted output to stdout\n")
+        .concat("  --max-width N       Target maximum column width (default: 120)\n")
+        .concat("  --indent N          Spaces per indent level (default: 4)\n")
+        .concat("  --config PATH       Path to blood-fmt.toml or blood-fmt.json config file\n")
+        .concat("  -h, --help          Show this help message\n")
+        .concat("  -V, --version       Show version\n")
 }
 
 priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
@@ -84,6 +96,8 @@ priv fn load_config(opts: CliOpts) -> Result<Config, str> needs { std.sys.Fs } {
     let cfg = Config.default()
     let cfg_path = if opts.config_path != "" {
         opts.config_path.clone()
+    } else if std.sys.Fs.exists("blood-fmt.toml") ?? false {
+        "blood-fmt.toml"
     } else if std.sys.Fs.exists("blood-fmt.json") ?? false {
         "blood-fmt.json"
     } else {
@@ -94,8 +108,15 @@ priv fn load_config(opts: CliOpts) -> Result<Config, str> needs { std.sys.Fs } {
             std.sys.IoError { .. } => return .Err("cannot read config file: $cfg_path")
             std.Malformed { .. } => return .Err("invalid UTF-8 in config file: $cfg_path")
         }
-        cfg = try { Config.from_json(text)? } catch {
-            std.json.Bad { .. } => return .Err("invalid JSON in config file: $cfg_path")
+        if cfg_path.ends_with(".toml") {
+            cfg = match Config.from_toml(text) {
+                .Ok(c) => c
+                .Err(msg) => return .Err("invalid TOML in $cfg_path ($msg)")
+            }
+        } else {
+            cfg = try { Config.from_json(text)? } catch {
+                std.json.Bad { .. } => return .Err("invalid JSON in config file: $cfg_path")
+            }
         }
     }
     if opts.max_width > 0 {

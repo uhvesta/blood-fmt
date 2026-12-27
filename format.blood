@@ -14,9 +14,16 @@ priv struct Fmt {
     last_tok: u64 = NO_PAIR
 }
 
+/// Pre-built 128-space buffer for single-memcpy indentation writes.
+priv const INDENT_SPACES: str = "                                                                                                                                "
+
 /// Formats `src` using `cfg`. Preserves all comments, strings, and `// blood-fmt: off` regions.
+/// Fast-paths already-formatted inputs in a single O(N) pass.
 pub fn format_source(src: str, cfg: Config) -> str {
     let pass1 = format_pass(src, cfg)
+    if pass1 == src {
+        return pass1
+    }
     let pass2 = format_pass(pass1, cfg)
     if pass2 == pass1 {
         return pass1
@@ -104,8 +111,8 @@ priv fn mark_if_chain(
         branches.push(open)
         chain_end = close + 1
 
-        if range_has_comment(tokens, open, close + 1)
-            || range_has_newline(tokens, open, close + 1)
+        if range_has_comment(info, open, close + 1)
+            || range_has_newline(info, open, close + 1)
             || brace_has_multi_stmts(tokens, info.pair, open, close)
             || range_has_control_flow(src, tokens, open, close)
         {
@@ -130,8 +137,8 @@ priv fn mark_if_chain(
             }
             branches.push(after_else)
             chain_end = eclose + 1
-            if range_has_comment(tokens, after_else, eclose + 1)
-                || range_has_newline(tokens, after_else, eclose + 1)
+            if range_has_comment(info, after_else, eclose + 1)
+                || range_has_newline(info, after_else, eclose + 1)
                 || brace_has_multi_stmts(tokens, info.pair, after_else, eclose)
                 || range_has_control_flow(src, tokens, after_else, eclose)
             {
@@ -198,10 +205,12 @@ priv fn write_indent(mut f: Fmt) {
         return
     }
     let spaces = f.indent * f.cfg.indent_width
-    let k: u64 = 0
-    while k < spaces {
-        f.out.push_byte(' ')
-        k += 1
+    let rem = spaces
+    let buf: [u8] = INDENT_SPACES
+    while rem > 0 {
+        let chunk = if rem < 128 { rem } else { 128 }
+        f.out.push_bytes(buf[0..chunk])
+        rem -= chunk
     }
     f.col = spaces
     f.at_line_start = false
@@ -224,7 +233,7 @@ priv fn write_blank_line(mut f: Fmt) {
     let len = f.out.len()
     if len >= 2 {
         let view = f.out.view_of()
-        if view [len - 1] == '\n' && view [len - 2] != '\n' {
+        if view[len - 1] == '\n' && view[len - 2] != '\n' {
             f.out.push_byte('\n')
         }
     }
@@ -557,7 +566,7 @@ priv fn fmt_range(mut f: Fmt, lo: u64, hi: u64, allow_chain_break: bool) {
         }
 
         // Break chained `.method()` calls if the original already broke before `.` across a newline.
-        if i > lo && tok.kind is .Dot && tok.newlines_before > 0 && !tok.space_before {
+        if i > lo && tok.kind is .Dot && tok.newlines_before > 0 {
             if !chain_indented {
                 f.indent += 1
                 chain_indented = true
@@ -656,8 +665,8 @@ priv fn fmt_delimited_list(mut f: Fmt, open: u64, close: u64, is_bracket: bool) 
 
     let items = split_list_items(f.tokens, f.info, open + 1, close)
     let has_comma = range_has_top_comma(f.tokens, f.info, open + 1, close)
-    let has_comments = range_has_comment(f.tokens, open + 1, close)
-    let was_multiline = range_has_newline(f.tokens, open, close + 1)
+    let has_comments = range_has_comment(f.info, open + 1, close)
+    let was_multiline = range_has_newline(f.info, open, close + 1)
     let fw = flat_width(f.src, f.tokens, f.info, open, close + 1)
     let start_col = if f.at_line_start { f.indent * f.cfg.indent_width } else { f.col }
     let too_wide = fw == std.u64.MAX || start_col + fw > f.cfg.max_width
@@ -851,8 +860,8 @@ priv fn fmt_inline_list_items(mut f: Fmt, lo: u64, hi: u64) {
 /// Formats any `{ ... }` brace group from `open` to `close` (inclusive).
 priv fn fmt_brace(mut f: Fmt, open: u64, close: u64) {
     let kind = f.info.brace_kind[open]
-    let has_comments = range_has_comment(f.tokens, open + 1, close)
-    let was_multiline = range_has_newline(f.tokens, open, close + 1)
+    let has_comments = range_has_comment(f.info, open + 1, close)
+    let was_multiline = range_has_newline(f.info, open, close + 1)
     let fw = flat_width(f.src, f.tokens, f.info, open, close + 1)
     let start_col = if f.at_line_start { f.indent * f.cfg.indent_width } else { f.col }
     let too_wide = fw == std.u64.MAX || start_col + fw > f.cfg.max_width

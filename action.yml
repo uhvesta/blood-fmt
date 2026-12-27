@@ -42,7 +42,7 @@ runs:
       run: |
         set -euo pipefail
         mkdir -p "$HOME/.cache/blood-fmt-bin"
-        (cd "${{ github.action_path }}" && blood build --dev -o "$HOME/.cache/blood-fmt-bin/blood-fmt")
+        (cd "${{ github.action_path }}" && blood build --release -o "$HOME/.cache/blood-fmt-bin/blood-fmt")
 
     - name: Run blood-fmt
       shell: bash

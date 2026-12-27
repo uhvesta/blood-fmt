@@ -1,7 +1,7 @@
-/// Formatting configuration and JSON loader for `blood-fmt`.
+/// Formatting configuration with TOML (`blood-fmt.toml`) and JSON (`blood-fmt.json`) support.
 namespace blood_fmt
 
-/// Configuration controlling vertical-first layout and line-width budgets (tuneable via `blood-fmt.json`).
+/// Configuration controlling vertical-first layout and line-width budgets (tuneable like `rustfmt`).
 @derive(Copy, Eq, Show)
 pub struct Config {
     /// Target maximum column width before wrapping lists, conditions, and expressions (default: 120).
@@ -26,6 +26,110 @@ pub struct Config {
 
 pub fn Config.default() -> Config {
     Config {}
+}
+
+/// Applies one parsed key/value option to `cfg`. Returns `false` on invalid value.
+priv fn apply_config_kv(mut cfg: Config, key: view str, val: view str) -> bool {
+    if key == "max_width" {
+        let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
+        if n < 40 || n > 400 {
+            return false
+        }
+        cfg.max_width = n
+    } else if key == "indent_width" {
+        let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
+        if n < 1 || n > 8 {
+            return false
+        }
+        cfg.indent_width = n
+    } else if key == "max_blank_lines" {
+        let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
+        if n > 4 {
+            return false
+        }
+        cfg.max_blank_lines = n
+    } else if key == "expand_semicolons" {
+        let .Some(b) = parse_toml_bool(val) else { return false }
+        cfg.expand_semicolons = b
+    } else if key == "expand_multi_branch_if" {
+        let .Some(b) = parse_toml_bool(val) else { return false }
+        cfg.expand_multi_branch_if = b
+    } else if key == "struct_lit_multiline_fields" {
+        let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
+        cfg.struct_lit_multiline_fields = n
+    } else if key == "decl_multiline_members" {
+        let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
+        cfg.decl_multiline_members = n
+    } else if key == "strip_semicolons" {
+        let .Some(b) = parse_toml_bool(val) else { return false }
+        cfg.strip_semicolons = b
+    } else if key == "trailing_comma" {
+        let .Some(b) = parse_toml_bool(val) else { return false }
+        cfg.trailing_comma = b
+    }
+    true
+}
+
+priv fn parse_toml_bool(val: view str) -> Option<bool> {
+    if val == "true" {
+        .Some(true)
+    } else if val == "false" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Strips an inline `# ...` TOML comment outside quotes and trims whitespace.
+priv fn strip_toml_comment(line: view str) -> view str from { line } {
+    let bytes: [u8] = line
+    let n = bytes.len()
+    let in_str = false
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == '\\' && in_str && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == '"' {
+            in_str = !in_str
+        } else if b == '#' && !in_str {
+            return line[0..i]
+        }
+        i += 1
+    }
+    line
+}
+
+/// Parses a `blood-fmt.toml` config string on top of `Config.default()`.
+/// Supports flat `key = value` pairs, `[format]`/`[blood-fmt]` section headers, and `#` comments.
+pub fn Config.from_toml(text: str) -> Result<Config, str> {
+    let cfg = Config.default()
+    let line_no: u64 = 0
+    for raw_line in text.lines() {
+        line_no += 1
+        let clean = strip_toml_comment(raw_line).trim()
+        if clean.is_empty() {
+            continue
+        }
+        if clean.starts_with("[") && clean.ends_with("]") {
+            continue
+        }
+        let eq = match (try clean.find("=")).ok() {
+            .Some(pos) => pos
+            .None => return .Err("line $line_no: expected `key = value`")
+        }
+        let key = clean[0..eq].trim()
+        let val = clean[eq + 1..clean.len()].trim()
+        if key.is_empty() || val.is_empty() {
+            return .Err("line $line_no: empty key or value")
+        }
+        if !apply_config_kv(mut cfg, key, val) {
+            return .Err("line $line_no: invalid value `$val` for `$key`")
+        }
+    }
+    .Ok(cfg)
 }
 
 /// Parses a `blood-fmt.json` config string on top of `Config.default()`.

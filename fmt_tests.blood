@@ -86,7 +86,20 @@ test "long boolean chain wraps vertically at logical operators" {
     assert out.contains("\n        && ")
 }
 
-test "config parses blood-fmt.json" {
+test "config parses blood-fmt.toml and blood-fmt.json" {
+    let toml_cfg = match Config.from_toml("# Blood formatter config\n[format]\nmax_width = 100 # custom width\nindent_width = 2\nmax_blank_lines = 2\nstruct_lit_multiline_fields = 4\ntrailing_comma = false\n") {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            Config.default()
+        }
+    }
+    assert toml_cfg.max_width == 100
+    assert toml_cfg.indent_width == 2
+    assert toml_cfg.max_blank_lines == 2
+    assert toml_cfg.struct_lit_multiline_fields == 4
+    assert !toml_cfg.trailing_comma
+
     let cfg = Config.from_json("{\"max_width\": 88, \"indent_width\": 2, \"struct_lit_multiline_fields\": 2}")?
     assert cfg.max_width == 88
     assert cfg.indent_width == 2
