@@ -1,0 +1,7 @@
+/// `blood-fmt`: vertical-first, lossless code formatter for the Blood programming language.
+Package {
+    name: "blood-fmt"
+    version: "0.1.0"
+    src: "."
+    entry: "blood_fmt.main"
+}

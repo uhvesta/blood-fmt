@@ -1,0 +1,1297 @@
+/// Vertical-first, lossless formatter for Blood source code.
+namespace blood_fmt
+
+priv struct Fmt {
+    src: str
+    tokens: Vec<Token>
+    info: LayoutInfo
+    cfg: Config
+    forced_vertical: Vec<bool>
+    out: std.bytes.Bytes
+    indent: u64 = 0
+    col: u64 = 0
+    at_line_start: bool = true
+    last_tok: u64 = NO_PAIR
+}
+
+/// Formats `src` using `cfg`. Preserves all comments, strings, and `// blood-fmt: off` regions.
+pub fn format_source(src: str, cfg: Config) -> str {
+    let pass1 = format_pass(src, cfg)
+    let pass2 = format_pass(pass1, cfg)
+    if pass2 == pass1 {
+        return pass1
+    }
+    format_pass(pass2, cfg)
+}
+
+priv fn format_pass(src: str, cfg: Config) -> str {
+    let tokens = tokenize(src)
+    let n = tokens.len()
+    if n == 0 {
+        return ""
+    }
+    let info = analyze(src, tokens)
+    let forced_vertical = compute_forced_vertical_if_chains(src, tokens, info, cfg)
+    let f = Fmt {
+        src: src.clone()
+        tokens
+        info
+        cfg
+        forced_vertical
+        out: std.bytes.Bytes.with_capacity(src.len() + src.len() / 8)
+    }
+    fmt_statements(mut f, 0, n, true)
+    finish_output(mut f)
+}
+
+/// Scans `if ... { ... } (else if ... { ... })* (else { ... })?` chains and marks all branch
+/// braces in multi-branch or dense chains so they expand uniformly to vertical blocks.
+priv fn compute_forced_vertical_if_chains(
+    src: str,
+    tokens: [Token],
+    info: LayoutInfo,
+    cfg: Config,
+) -> Vec<bool> {
+    let n = tokens.len()
+    let forced = Vec.filled<bool>(n, false)
+    let i: u64 = 0
+    while i < n {
+        if tokens[i].kind is .Ident && tokens[i].text(src) == "if" {
+            // Skip `else if` here — it is already handled as part of its leading `if`.
+            let prev = prev_code(tokens, i)
+            let is_else_if = prev != NO_PAIR
+                && tokens[prev].kind is .Ident
+                && tokens[prev].text(src) == "else"
+            if !is_else_if {
+                mark_if_chain(src, tokens, info, cfg, i, mut forced)
+            }
+        }
+        i += 1
+    }
+    forced
+}
+
+/// Inspects one full `if`/`else if`/`else` chain starting at `if_idx`.
+priv fn mark_if_chain(
+    src: str,
+    tokens: [Token],
+    info: LayoutInfo,
+    cfg: Config,
+    if_idx: u64,
+    mut forced: Vec<bool>,
+) {
+    let n = tokens.len()
+    let branches: Vec<u64> = []
+    let has_else_if = false
+    let any_complex = false
+    let cur = if_idx
+    let chain_end = if_idx
+
+    // Whether this `if` appears as the RHS of `=`, `=>`, `return`, `(`, `[`, `,`, `:`.
+    let prev = prev_code(tokens, if_idx)
+    let is_expr_pos = prev != NO_PAIR && (
+        tokens[prev].kind is .Eq | .FatArrow | .LParen | .LBracket | .Comma | .Colon
+        || (tokens[prev].kind is .Ident && (
+            tokens[prev].text(src) == "return" || tokens[prev].text(src) == "break"
+        ))
+    )
+
+    while cur < n {
+        // Find the `{` that opens this branch's body (skipping parenthesized/bracketed parts of condition).
+        let open = find_branch_brace(tokens, info, cur)
+        if open == NO_PAIR {
+            break
+        }
+        let close = info.pair[open]
+        if close == NO_PAIR {
+            break
+        }
+        branches.push(open)
+        chain_end = close + 1
+
+        if range_has_comment(tokens, open, close + 1)
+            || range_has_newline(tokens, open, close + 1)
+            || brace_has_multi_stmts(tokens, info.pair, open, close)
+            || range_has_control_flow(src, tokens, open, close)
+        {
+            any_complex = true
+        }
+
+        let after = next_code(tokens, close)
+        if after == NO_PAIR || !(tokens[after].kind is .Ident) || tokens[after].text(src) != "else" {
+            break
+        }
+        let after_else = next_code(tokens, after)
+        if after_else == NO_PAIR {
+            break
+        }
+        if tokens[after_else].kind is .Ident && tokens[after_else].text(src) == "if" {
+            has_else_if = true
+            cur = after_else
+        } else if tokens[after_else].kind is .LBrace {
+            let eclose = info.pair[after_else]
+            if eclose == NO_PAIR {
+                break
+            }
+            branches.push(after_else)
+            chain_end = eclose + 1
+            if range_has_comment(tokens, after_else, eclose + 1)
+                || range_has_newline(tokens, after_else, eclose + 1)
+                || brace_has_multi_stmts(tokens, info.pair, after_else, eclose)
+                || range_has_control_flow(src, tokens, after_else, eclose)
+            {
+                any_complex = true
+            }
+            break
+        } else {
+            break
+        }
+    }
+
+    if branches.len() == 0 {
+        return
+    }
+    let fw = flat_width(src, tokens, info, if_idx, chain_end)
+    let expand = any_complex
+        || !is_expr_pos
+        || (cfg.expand_multi_branch_if && has_else_if)
+        || fw + 12 > cfg.max_width
+
+    if expand {
+        for b in branches {
+            forced[b] = true
+        }
+    }
+}
+
+/// Finds the `{` opening a branch body after `if <cond>` starting at `start`.
+priv fn find_branch_brace(tokens: [Token], info: LayoutInfo, start: u64) -> u64 {
+    let n = tokens.len()
+    let i = start + 1
+    while i < n {
+        let k = tokens[i].kind
+        if k is .LParen | .LBracket {
+            let m = info.pair[i]
+            if m == NO_PAIR {
+                return NO_PAIR
+            }
+            i = m + 1
+            continue
+        }
+        if k is .LBrace {
+            // Skip struct pattern `{ .. }` inside `if x is .Foo { .. } { body }`.
+            if info.brace_kind[i] is .StructLit {
+                let m = info.pair[i]
+                if m == NO_PAIR {
+                    return NO_PAIR
+                }
+                let nxt = next_code(tokens, m)
+                if nxt != NO_PAIR && (tokens[nxt].kind is .LBrace | .AmpAmp | .PipePipe) {
+                    i = m + 1
+                    continue
+                }
+            }
+            return i
+        }
+        if k is .Semi | .RBrace {
+            return NO_PAIR
+        }
+        i += 1
+    }
+    NO_PAIR
+}
+
+priv fn write_indent(mut f: Fmt) {
+    if !f.at_line_start {
+        return
+    }
+    let spaces = f.indent * f.cfg.indent_width
+    let k: u64 = 0
+    while k < spaces {
+        f.out.push_byte(' ')
+        k += 1
+    }
+    f.col = spaces
+    f.at_line_start = false
+}
+
+priv fn write_nl(mut f: Fmt) {
+    if !f.at_line_start {
+        f.out.push_byte('\n')
+        f.col = 0
+        f.at_line_start = true
+        f.last_tok = NO_PAIR
+    }
+}
+
+priv fn write_blank_line(mut f: Fmt) {
+    write_nl(mut f)
+    if f.cfg.max_blank_lines == 0 {
+        return
+    }
+    let len = f.out.len()
+    if len >= 2 {
+        let view = f.out.view_of()
+        if view[len - 1] == '\n' && view[len - 2] != '\n' {
+            f.out.push_byte('\n')
+        }
+    }
+}
+
+priv fn write_raw_str(mut f: Fmt, text: view str) {
+    let bytes: [u8] = text
+    f.out.push_bytes(bytes)
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '\n' {
+            f.col = 0
+        } else {
+            f.col += 1
+        }
+        i += 1
+    }
+}
+
+priv fn write_tok(mut f: Fmt, idx: u64) {
+    let tok = f.tokens[idx]
+    if f.at_line_start {
+        write_indent(mut f)
+    } else if f.last_tok != NO_PAIR && needs_space_between(f.src, f.tokens, f.info, f.last_tok, idx) {
+        f.out.push_byte(' ')
+        f.col += 1
+    }
+    write_raw_str(mut f, tok.text(f.src))
+    f.last_tok = idx
+    if tok.is_comment() || tok.kind is .Shebang {
+        write_nl(mut f)
+    }
+}
+
+priv fn finish_output(mut f: Fmt) -> str {
+    write_nl(mut f)
+    // Trim trailing blank lines so files end with exactly one `\n`.
+    let bytes = f.out.view_of()
+    let end = bytes.len()
+    while end >= 2 && bytes[end - 1] == '\n' && bytes[end - 2] == '\n' {
+        end -= 1
+    }
+    let trimmed = std.bytes.Bytes.with_capacity(end)
+    trimmed.push_bytes(bytes[0..end])
+    (try trimmed.to_str()).ok() ?? f.src.clone()
+}
+
+/// Checks if a line comment is a `// blood-fmt: off` directive.
+priv fn is_fmt_off(src: str, tok: Token) -> bool {
+    if !(tok.kind is .LineComment) {
+        return false
+    }
+    let t = tok.text(src).trim()
+    t == "// blood-fmt: off" || t == "// blood-fmt:off"
+}
+
+/// Checks if a line comment is a `// blood-fmt: on` directive.
+priv fn is_fmt_on(src: str, tok: Token) -> bool {
+    if !(tok.kind is .LineComment) {
+        return false
+    }
+    let t = tok.text(src).trim()
+    t == "// blood-fmt: on" || t == "// blood-fmt:on"
+}
+
+/// Emits a verbatim `// blood-fmt: off` ... `// blood-fmt: on` region untouched.
+priv fn emit_verbatim_region(mut f: Fmt, start_idx: u64, hi: u64) -> u64 {
+    let end_idx = start_idx + 1
+    while end_idx < hi {
+        if is_fmt_on(f.src, f.tokens[end_idx]) {
+            end_idx += 1
+            break
+        }
+        end_idx += 1
+    }
+    // Start from the beginning of start_idx's line.
+    let bytes: [u8] = f.src
+    let byte_lo = f.tokens[start_idx].lo
+    while byte_lo > 0 && bytes[byte_lo - 1] != '\n' {
+        byte_lo -= 1
+    }
+    let byte_hi = f.tokens[end_idx - 1].hi
+    write_nl(mut f)
+    f.out.push_bytes(bytes[byte_lo..byte_hi])
+    f.out.push_byte('\n')
+    f.col = 0
+    f.at_line_start = true
+    f.last_tok = NO_PAIR
+    end_idx
+}
+
+/// Returns whether a statement split should occur at `idx` (before `tokens[idx]`) inside a block.
+priv fn is_stmt_boundary(src: str, tokens: [Token], info: LayoutInfo, idx: u64, prev_idx: u64) -> bool {
+    let tok = tokens[idx]
+    if tok.newlines_before == 0 {
+        return false
+    }
+    if prev_idx == NO_PAIR {
+        return true
+    }
+    let prev = tokens[prev_idx]
+    if prev.is_comment() || prev.kind is .Shebang {
+        return true
+    }
+    if tok.is_comment() {
+        return true
+    }
+    // Previous token explicitly continues onto the next line.
+    let pk = prev.kind
+    if pk is .Eq | .FatArrow | .Arrow | .Comma | .Colon
+        | .AmpAmp | .PipePipe | .QuestionQuestion
+        | .Plus | .Minus | .Star | .Slash | .Percent
+        | .EqEq | .NotEq | .Lt | .LtEq | .Gt | .GtEq
+        | .Amp | .Pipe | .Caret | .LtLt | .GtGt
+        | .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq
+        | .AmpEq | .PipeEq | .CaretEq | .LtLtEq | .GtGtEq
+        | .Dot
+    {
+        if !(pk is .Gt && info.is_generic_angle[prev_idx]) {
+            return false
+        }
+    }
+    // Next token explicitly continues the preceding expression/item.
+    let ck = tok.kind
+    if ck is .AmpAmp | .PipePipe | .QuestionQuestion
+        | .Plus | .Star | .Slash | .Percent
+        | .EqEq | .NotEq | .LtEq | .GtEq | .Pipe | .Caret | .LtLt | .GtGt
+        | .Arrow | .FatArrow
+    {
+        return false
+    }
+    // Only lowercase member chains (`.method()`) continue across a newline, never UpperCamel `.Variant`.
+    if ck is .Dot {
+        if idx + 1 < tokens.len() && tokens[idx + 1].kind is .Ident {
+            let nw = tokens[idx + 1].text(src)
+            if nw.len() > 0 {
+                let b0 = nw.byte(0)
+                if b0 >= 'a' && b0 <= 'z' {
+                    return false
+                }
+            }
+        }
+    }
+    if ck is .Ident {
+        let w = tok.text(src)
+        if w == "else" || w == "catch" || w == "where" || w == "needs" || w == "fails" || w == "requires" || w == "ensures" {
+            return false
+        }
+    }
+    // Attribute `@foo` stays glued to the declaration on the next line, unless a blank line separated them.
+    if pk is .Ident || pk is .RParen {
+        // Check if previous line started with `@` (attribute line) -> still its own line so formatting emits newline cleanly!
+    }
+    true
+}
+
+/// Formats a sequence of top-level items or block statements in `[lo..hi)`.
+priv fn fmt_statements(mut f: Fmt, lo: u64, hi: u64, is_file_top: bool) {
+    let i = lo
+    let emitted_any = false
+    let prev_was_doc_or_attr = false
+
+    while i < hi {
+        let tok = f.tokens[i]
+
+        // Skip redundant top-level semicolons.
+        if tok.kind is .Semi {
+            if !f.cfg.strip_semicolons {
+                write_tok(mut f, i)
+            }
+            i += 1
+            continue
+        }
+
+        // Handle verbatim `// blood-fmt: off` regions.
+        if is_fmt_off(f.src, tok) {
+            if emitted_any && tok.newlines_before >= 2 {
+                write_blank_line(mut f)
+            }
+            i = emit_verbatim_region(mut f, i, hi)
+            emitted_any = true
+            prev_was_doc_or_attr = false
+            continue
+        }
+
+        // Standalone comments.
+        if tok.is_comment() || tok.kind is .Shebang {
+            if emitted_any && tok.newlines_before >= 2 && !prev_was_doc_or_attr {
+                write_blank_line(mut f)
+            } else if emitted_any {
+                write_nl(mut f)
+            }
+            write_tok(mut f, i)
+            emitted_any = true
+            prev_was_doc_or_attr = tok.kind is .DocComment
+            i += 1
+            continue
+        }
+
+        // Preserve at most one blank line between statements/items (never after doc/attr).
+        if emitted_any {
+            if tok.newlines_before >= 2 && !prev_was_doc_or_attr {
+                write_blank_line(mut f)
+            } else {
+                write_nl(mut f)
+            }
+        }
+
+        // Find the end of this statement/item.
+        let stmt_end = find_statement_end(f.src, f.tokens, f.info, i, hi)
+
+        // Check if this line is a standalone attribute (`@derive(...)`, `@inline`) on its own line.
+        let is_attr_line = tok.kind is .At && stmt_end <= hi && !stmt_has_decl_kw(f.src, f.tokens, i, stmt_end)
+
+        // Format the statement (stripping trailing `;` if present).
+        let code_end = stmt_end
+        if code_end > i && f.tokens[code_end - 1].kind is .Semi && f.cfg.strip_semicolons {
+            code_end -= 1
+        }
+        fmt_range(mut f, i, code_end, true)
+
+        // Attach any trailing inline comment on the same line.
+        let next_i = stmt_end
+        if next_i < hi && f.tokens[next_i].is_comment() && f.tokens[next_i].newlines_before == 0 {
+            write_tok(mut f, next_i)
+            next_i += 1
+        }
+
+        emitted_any = true
+        prev_was_doc_or_attr = is_attr_line
+        // Keep namespace header separated cleanly if original had blank line (handled above).
+        if is_file_top && tok.kind is .Ident && tok.text(f.src) == "namespace" {
+            prev_was_doc_or_attr = false
+        }
+        i = next_i
+    }
+}
+
+priv fn stmt_has_decl_kw(src: str, tokens: [Token], lo: u64, hi: u64) -> bool {
+    let i = lo
+    while i < hi {
+        if tokens[i].kind is .Ident {
+            let w = tokens[i].text(src)
+            if w == "pub" || w == "priv" || w == "fn" || w == "struct" || w == "enum" || w == "trait" || w == "service" || w == "layer" || w == "impl" || w == "const" || w == "type" || w == "test" {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Finds the exclusive end index of the statement starting at `lo` within `[lo..hi)`.
+priv fn find_statement_end(src: str, tokens: [Token], info: LayoutInfo, lo: u64, hi: u64) -> u64 {
+    let i = lo
+    let prev = NO_PAIR
+    while i < hi {
+        let tok = tokens[i]
+        if i > lo && is_stmt_boundary(src, tokens, info, i, prev) {
+            return i
+        }
+        if tok.is_comment() {
+            return i
+        }
+        if tok.kind is .Semi {
+            return i + 1
+        }
+        if tok.kind is .LParen | .LBracket | .LBrace {
+            let m = info.pair[i]
+            if m != NO_PAIR && m < hi {
+                prev = m
+                i = m + 1
+                continue
+            }
+        }
+        prev = i
+        i += 1
+    }
+    hi
+}
+
+/// Formats a contiguous expression/statement token range `[lo..hi)`.
+priv fn fmt_range(mut f: Fmt, lo: u64, hi: u64, allow_chain_break: bool) {
+    if lo >= hi {
+        return
+    }
+    let break_chains = allow_chain_break && should_break_bool_chain(f, lo, hi)
+    let chain_indented = false
+
+    let i = lo
+    while i < hi {
+        let tok = f.tokens[i]
+
+        if tok.is_comment() {
+            if tok.newlines_before > 0 && !f.at_line_start {
+                write_nl(mut f)
+            }
+            write_tok(mut f, i)
+            i += 1
+            continue
+        }
+
+        if tok.kind is .Semi {
+            if f.cfg.strip_semicolons {
+                i += 1
+                continue
+            }
+            write_tok(mut f, i)
+            i += 1
+            continue
+        }
+
+        // Break long top-level `&&`, `||`, `??` chains vertically.
+        if break_chains && i > lo && (tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion) {
+            if !chain_indented {
+                f.indent += 1
+                chain_indented = true
+            }
+            write_nl(mut f)
+            write_tok(mut f, i)
+            i += 1
+            continue
+        }
+
+        // Break chained `.method()` calls if the original already broke before `.` across a newline.
+        if i > lo && tok.kind is .Dot && tok.newlines_before > 0 && !tok.space_before {
+            if !chain_indented {
+                f.indent += 1
+                chain_indented = true
+            }
+            write_nl(mut f)
+            write_tok(mut f, i)
+            i += 1
+            continue
+        }
+
+        // Parenthesized list or expression `(...)`.
+        if tok.kind is .LParen {
+            let close = f.info.pair[i]
+            if close != NO_PAIR && close < hi {
+                fmt_delimited_list(mut f, i, close, false)
+                i = close + 1
+                continue
+            }
+        }
+
+        // Bracketed list or index `[...]`.
+        if tok.kind is .LBracket {
+            let close = f.info.pair[i]
+            if close != NO_PAIR && close < hi {
+                fmt_delimited_list(mut f, i, close, true)
+                i = close + 1
+                continue
+            }
+        }
+
+        // Braced group `{ ... }`.
+        if tok.kind is .LBrace {
+            let close = f.info.pair[i]
+            if close != NO_PAIR && close < hi {
+                if chain_indented {
+                    f.indent -= 1
+                    chain_indented = false
+                }
+                fmt_brace(mut f, i, close)
+                i = close + 1
+                continue
+            }
+        }
+
+        write_tok(mut f, i)
+        i += 1
+    }
+
+    if chain_indented {
+        f.indent -= 1
+    }
+}
+
+/// Checks if `[lo..hi)` has top-level `&&`/`||`/`??` and exceeds `cfg.max_width`.
+priv fn should_break_bool_chain(f: Fmt, lo: u64, hi: u64) -> bool {
+    // Find end of first header / expression before any `{`.
+    let scan_end = lo
+    let ops: u64 = 0
+    let i = lo
+    while i < hi {
+        let k = f.tokens[i].kind
+        if k is .LBrace {
+            break
+        }
+        if k is .LParen | .LBracket {
+            let m = f.info.pair[i]
+            if m != NO_PAIR && m < hi {
+                i = m + 1
+                scan_end = i
+                continue
+            }
+        }
+        if k is .AmpAmp | .PipePipe | .QuestionQuestion {
+            ops += 1
+        }
+        i += 1
+        scan_end = i
+    }
+    if ops == 0 {
+        return false
+    }
+    let fw = flat_width(f.src, f.tokens, f.info, lo, scan_end)
+    let start_col = if f.at_line_start { f.indent * f.cfg.indent_width } else { f.col }
+    fw == std.u64.MAX || start_col + fw > f.cfg.max_width
+}
+
+/// Formats `(...)` or `[...]` from `open` to `close` (inclusive).
+priv fn fmt_delimited_list(mut f: Fmt, open: u64, close: u64, is_bracket: bool) {
+    // Check for array repeat `[val; N]` or list comprehension `[e for x in xs]` — never split on `,` or strip `;`.
+    if is_bracket && bracket_is_special(f.src, f.tokens, f.info, open, close) {
+        write_tok(mut f, open)
+        fmt_inline_list_items(mut f, open + 1, close)
+        write_tok(mut f, close)
+        return
+    }
+
+    let items = split_list_items(f.tokens, f.info, open + 1, close)
+    let has_comma = range_has_top_comma(f.tokens, f.info, open + 1, close)
+    let has_comments = range_has_comment(f.tokens, open + 1, close)
+    let was_multiline = range_has_newline(f.tokens, open, close + 1)
+    let fw = flat_width(f.src, f.tokens, f.info, open, close + 1)
+    let start_col = if f.at_line_start { f.indent * f.cfg.indent_width } else { f.col }
+    let too_wide = fw == std.u64.MAX || start_col + fw > f.cfg.max_width
+
+    let can_wrap_items = items.len() > 0 && (has_comma || is_bracket || items.len() >= 2)
+    let should_wrap = can_wrap_items && (has_comments || too_wide || (was_multiline && items.len() >= 2))
+
+    if !should_wrap {
+        write_tok(mut f, open)
+        if !has_comma && !is_bracket && too_wide {
+            fmt_range(mut f, open + 1, close, true)
+        } else {
+            fmt_inline_list_items(mut f, open + 1, close)
+        }
+        write_tok(mut f, close)
+        return
+    }
+
+    // Vertical list layout: one item per line, indented +1, trailing comma when configured.
+    write_tok(mut f, open)
+    write_nl(mut f)
+    f.indent += 1
+    let idx: u64 = 0
+    while idx < items.len() {
+        let (ilo, ihi) = items[idx]
+        fmt_range(mut f, ilo, ihi, true)
+        let is_last = idx + 1 == items.len()
+        let ends_with_comment = ihi > ilo && f.tokens[ihi - 1].is_comment()
+        if !ends_with_comment && (!is_last || (f.cfg.trailing_comma && (has_comma || items.len() >= 2 || is_bracket))) {
+            // Only emit comma if item actually has code tokens (not a pure comment item).
+            if range_has_code(f.tokens, ilo, ihi) {
+                f.out.push_byte(',')
+                f.col += 1
+            }
+        }
+        write_nl(mut f)
+        idx += 1
+    }
+    f.indent -= 1
+    write_tok(mut f, close)
+}
+
+priv fn bracket_is_special(src: str, tokens: [Token], info: LayoutInfo, open: u64, close: u64) -> bool {
+    let i = open + 1
+    while i < close {
+        let k = tokens[i].kind
+        if k is .LParen | .LBracket | .LBrace {
+            let m = info.pair[i]
+            if m != NO_PAIR && m < close {
+                i = m + 1
+                continue
+            }
+        }
+        if k is .Semi {
+            return true
+        }
+        if k is .Ident && tokens[i].text(src) == "for" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn range_has_top_comma(tokens: [Token], info: LayoutInfo, lo: u64, hi: u64) -> bool {
+    let i = lo
+    let angle_depth: u64 = 0
+    while i < hi {
+        let k = tokens[i].kind
+        if k is .LParen | .LBracket | .LBrace {
+            let m = info.pair[i]
+            if m != NO_PAIR && m < hi {
+                i = m + 1
+                continue
+            }
+        }
+        if k is .Lt && info.is_generic_angle[i] {
+            angle_depth += 1
+        } else if k is .Gt && info.is_generic_angle[i] && angle_depth > 0 {
+            angle_depth -= 1
+        } else if k is .Comma && angle_depth == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn range_has_code(tokens: [Token], lo: u64, hi: u64) -> bool {
+    let i = lo
+    while i < hi {
+        if !tokens[i].is_comment() {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Splits top-level comma/newline-separated items inside `(...)` or `[...]` or `{...}`.
+priv fn split_list_items(tokens: [Token], info: LayoutInfo, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let items: Vec<(u64, u64)> = []
+    let start = lo
+    let i = lo
+    let saw_code = false
+    let angle_depth: u64 = 0
+    while i < hi {
+        let tok = tokens[i]
+        if tok.is_comment() {
+            if !saw_code && angle_depth == 0 {
+                items.push((i, i + 1))
+                start = i + 1
+                i += 1
+                continue
+            }
+            // Trailing comment on current item.
+            i += 1
+            continue
+        }
+        if tok.kind is .Lt && info.is_generic_angle[i] {
+            saw_code = true
+            angle_depth += 1
+            i += 1
+            continue
+        }
+        if tok.kind is .Gt && info.is_generic_angle[i] && angle_depth > 0 {
+            angle_depth -= 1
+            i += 1
+            continue
+        }
+        if tok.kind is .Comma && angle_depth == 0 {
+            if i > start {
+                items.push((start, i))
+            }
+            start = i + 1
+            saw_code = false
+            i += 1
+            continue
+        }
+        if tok.kind is .LParen | .LBracket | .LBrace {
+            saw_code = true
+            let m = info.pair[i]
+            if m != NO_PAIR && m < hi {
+                i = m + 1
+                continue
+            }
+        }
+        saw_code = true
+        i += 1
+    }
+    if start < hi {
+        items.push((start, hi))
+    }
+    items
+}
+
+/// Formats inline list items inside `(...)` / `[...]`, preserving semicolons inside `[T; N]`.
+priv fn fmt_inline_list_items(mut f: Fmt, lo: u64, hi: u64) {
+    let i = lo
+    while i < hi {
+        let tok = f.tokens[i]
+        if tok.kind is .LParen {
+            let m = f.info.pair[i]
+            if m != NO_PAIR && m < hi {
+                fmt_delimited_list(mut f, i, m, false)
+                i = m + 1
+                continue
+            }
+        }
+        if tok.kind is .LBracket {
+            let m = f.info.pair[i]
+            if m != NO_PAIR && m < hi {
+                fmt_delimited_list(mut f, i, m, true)
+                i = m + 1
+                continue
+            }
+        }
+        if tok.kind is .LBrace {
+            let m = f.info.pair[i]
+            if m != NO_PAIR && m < hi {
+                fmt_brace(mut f, i, m)
+                i = m + 1
+                continue
+            }
+        }
+        write_tok(mut f, i)
+        i += 1
+    }
+}
+
+/// Formats any `{ ... }` brace group from `open` to `close` (inclusive).
+priv fn fmt_brace(mut f: Fmt, open: u64, close: u64) {
+    let kind = f.info.brace_kind[open]
+    let has_comments = range_has_comment(f.tokens, open + 1, close)
+    let was_multiline = range_has_newline(f.tokens, open, close + 1)
+    let fw = flat_width(f.src, f.tokens, f.info, open, close + 1)
+    let start_col = if f.at_line_start { f.indent * f.cfg.indent_width } else { f.col }
+    let too_wide = fw == std.u64.MAX || start_col + fw > f.cfg.max_width
+
+    match kind {
+        .Empty => {
+            if has_comments {
+                write_tok(mut f, open)
+                write_nl(mut f)
+                f.indent += 1
+                fmt_statements(mut f, open + 1, close, false)
+                write_nl(mut f)
+                f.indent -= 1
+                write_tok(mut f, close)
+            } else {
+                write_tok(mut f, open)
+                write_tok(mut f, close)
+            }
+        }
+        .SetList => {
+            if has_comments || too_wide {
+                fmt_vertical_brace_items(mut f, open, close, true)
+            } else {
+                write_tok(mut f, open)
+                fmt_inline_list_items(mut f, open + 1, close)
+                write_tok(mut f, close)
+            }
+        }
+        .MatchBody => {
+            fmt_match_body(mut f, open, close)
+        }
+        .DeclBody => {
+            let members = count_brace_items(f.tokens, f.info.pair, open, close)
+            let expand = has_comments
+                || was_multiline
+                || too_wide
+                || members >= f.cfg.decl_multiline_members
+            if expand {
+                fmt_vertical_decl_body(mut f, open, close)
+            } else {
+                write_tok(mut f, open)
+                fmt_inline_list_items(mut f, open + 1, close)
+                write_tok(mut f, close)
+            }
+        }
+        .StructLit => {
+            let is_pat = struct_brace_is_pattern(f.tokens, f.info, open, close)
+            let fields = count_brace_items(f.tokens, f.info.pair, open, close)
+            let count_trigger = !is_pat
+                && f.cfg.struct_lit_multiline_fields > 0
+                && fields >= f.cfg.struct_lit_multiline_fields
+            let expand = has_comments || was_multiline || too_wide || count_trigger
+            if expand {
+                fmt_vertical_brace_items(mut f, open, close, false)
+            } else {
+                write_tok(mut f, open)
+                fmt_inline_struct_lit(mut f, open + 1, close)
+                write_tok(mut f, close)
+            }
+        }
+        .Closure => {
+            fmt_closure_brace(mut f, open, close, has_comments, was_multiline, too_wide)
+        }
+        .Block => {
+            let multi = brace_has_multi_stmts(f.tokens, f.info.pair, open, close)
+            let has_cf = range_has_control_flow(f.src, f.tokens, open, close)
+            let expand = f.forced_vertical[open]
+                || has_comments
+                || was_multiline
+                || too_wide
+                || (f.cfg.expand_semicolons && multi)
+                || has_cf
+            if expand {
+                write_tok(mut f, open)
+                write_nl(mut f)
+                f.indent += 1
+                fmt_statements(mut f, open + 1, close, false)
+                write_nl(mut f)
+                f.indent -= 1
+                write_tok(mut f, close)
+            } else {
+                write_tok(mut f, open)
+                fmt_range(mut f, open + 1, close, false)
+                write_tok(mut f, close)
+            }
+        }
+    }
+}
+
+/// Checks if a `{ ... }` struct brace is a destructuring pattern (followed by `=>`, `=`, `if`, `|`)
+/// rather than a constructed struct literal value.
+priv fn struct_brace_is_pattern(tokens: [Token], info: LayoutInfo, open: u64, close: u64) -> bool {
+    let after = next_code(tokens, close)
+    if after == NO_PAIR {
+        return false
+    }
+    let ak = tokens[after].kind
+    if ak is .FatArrow | .Eq | .Pipe {
+        return true
+    }
+    // Also detect shorthand-only patterns like `.TermOpened { name, place, host }` with no `:`.
+    let i = open + 1
+    while i < close {
+        let k = tokens[i].kind
+        if k is .LParen | .LBracket | .LBrace {
+            let m = info.pair[i]
+            if m != NO_PAIR && m < close {
+                i = m + 1
+                continue
+            }
+        }
+        if k is .Colon {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+/// Formats an inline struct literal ensuring single-line commas stay intact.
+priv fn fmt_inline_struct_lit(mut f: Fmt, lo: u64, hi: u64) {
+    let i = lo
+    while i < hi {
+        // Drop a trailing comma right before `}` on single-line struct literals (`Foo { a: 1 }`).
+        if f.tokens[i].kind is .Comma && i + 1 == hi {
+            i += 1
+            continue
+        }
+        let tok = f.tokens[i]
+        if tok.kind is .LParen {
+            let m = f.info.pair[i]
+            if m != NO_PAIR && m < hi {
+                fmt_delimited_list(mut f, i, m, false)
+                i = m + 1
+                continue
+            }
+        }
+        if tok.kind is .LBracket {
+            let m = f.info.pair[i]
+            if m != NO_PAIR && m < hi {
+                fmt_delimited_list(mut f, i, m, true)
+                i = m + 1
+                continue
+            }
+        }
+        if tok.kind is .LBrace {
+            let m = f.info.pair[i]
+            if m != NO_PAIR && m < hi {
+                fmt_brace(mut f, i, m)
+                i = m + 1
+                continue
+            }
+        }
+        write_tok(mut f, i)
+        i += 1
+    }
+}
+
+/// Formats a `struct`/`enum`/`trait`/`service`/`layer`/`impl` body vertically.
+priv fn fmt_vertical_decl_body(mut f: Fmt, open: u64, close: u64) {
+    write_tok(mut f, open)
+    write_nl(mut f)
+    f.indent += 1
+
+    // Check if the body holds comma-separated fields/variants vs method/statement declarations.
+    let has_fn_decl = decl_body_has_methods(f.src, f.tokens, f.info, open + 1, close)
+    if has_fn_decl {
+        fmt_statements(mut f, open + 1, close, false)
+    } else {
+        fmt_brace_field_lines(mut f, open + 1, close, false)
+    }
+
+    write_nl(mut f)
+    f.indent -= 1
+    write_tok(mut f, close)
+}
+
+priv fn decl_body_has_methods(src: str, tokens: [Token], info: LayoutInfo, lo: u64, hi: u64) -> bool {
+    let i = lo
+    while i < hi {
+        let tok = tokens[i]
+        if tok.kind is .LParen | .LBracket | .LBrace {
+            let m = info.pair[i]
+            if m != NO_PAIR && m < hi {
+                i = m + 1
+                continue
+            }
+        }
+        if tok.kind is .Ident {
+            let w = tok.text(src)
+            if w == "fn" || w == "let" || w == "const" || w == "type" {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Formats a vertical struct literal or set list (`needs`/`fails`/`provide`).
+priv fn fmt_vertical_brace_items(mut f: Fmt, open: u64, close: u64, keep_commas: bool) {
+    write_tok(mut f, open)
+    write_nl(mut f)
+    f.indent += 1
+    fmt_brace_field_lines(mut f, open + 1, close, keep_commas)
+    write_nl(mut f)
+    f.indent -= 1
+    write_tok(mut f, close)
+}
+
+/// Splits top-level fields/variants in `[lo..hi)` on commas or newlines and writes one per line.
+priv fn fmt_brace_field_lines(mut f: Fmt, lo: u64, hi: u64, keep_commas: bool) {
+    let i = lo
+    let emitted = false
+    let prev_was_doc = false
+
+    while i < hi {
+        let tok = f.tokens[i]
+        if tok.kind is .Comma {
+            i += 1
+            continue
+        }
+        if tok.is_comment() {
+            if emitted && tok.newlines_before >= 2 && !prev_was_doc {
+                write_blank_line(mut f)
+            } else if emitted {
+                write_nl(mut f)
+            }
+            write_tok(mut f, i)
+            emitted = true
+            prev_was_doc = tok.kind is .DocComment
+            i += 1
+            continue
+        }
+        if emitted {
+            if tok.newlines_before >= 2 && !prev_was_doc {
+                write_blank_line(mut f)
+            } else {
+                write_nl(mut f)
+            }
+        }
+
+        // Scan to end of this field/variant (next top-level `,` or newline boundary).
+        let end = find_field_end(f.src, f.tokens, f.info, i, hi)
+        fmt_range(mut f, i, end, true)
+        if keep_commas && f.cfg.trailing_comma {
+            f.out.push_byte(',')
+            f.col += 1
+        }
+        let next_i = end
+        if next_i < hi && f.tokens[next_i].kind is .Comma {
+            next_i += 1
+        }
+        if next_i < hi && f.tokens[next_i].is_comment() && f.tokens[next_i].newlines_before == 0 {
+            write_tok(mut f, next_i)
+            next_i += 1
+        }
+        emitted = true
+        prev_was_doc = false
+        i = next_i
+    }
+}
+
+priv fn find_field_end(src: str, tokens: [Token], info: LayoutInfo, lo: u64, hi: u64) -> u64 {
+    let i = lo
+    let prev = NO_PAIR
+    while i < hi {
+        let tok = tokens[i]
+        if tok.is_comment() {
+            return i
+        }
+        if tok.kind is .Comma {
+            return i
+        }
+        if i > lo && tok.newlines_before > 0 && is_stmt_boundary(src, tokens, info, i, prev) {
+            return i
+        }
+        if tok.kind is .LParen | .LBracket | .LBrace {
+            let m = info.pair[i]
+            if m != NO_PAIR && m < hi {
+                prev = m
+                i = m + 1
+                continue
+            }
+        }
+        prev = i
+        i += 1
+    }
+    hi
+}
+
+/// Formats a `match` body vertically, one arm per line, expanding dense arm blocks.
+priv fn fmt_match_body(mut f: Fmt, open: u64, close: u64) {
+    write_tok(mut f, open)
+    write_nl(mut f)
+    f.indent += 1
+
+    let i = open + 1
+    let emitted = false
+    while i < close {
+        let tok = f.tokens[i]
+        if tok.kind is .Comma {
+            i += 1
+            continue
+        }
+        if tok.is_comment() {
+            if emitted && tok.newlines_before >= 2 {
+                write_blank_line(mut f)
+            } else if emitted {
+                write_nl(mut f)
+            }
+            write_tok(mut f, i)
+            emitted = true
+            i += 1
+            continue
+        }
+        if emitted {
+            if tok.newlines_before >= 2 {
+                write_blank_line(mut f)
+            } else {
+                write_nl(mut f)
+            }
+        }
+
+        // Find `=>` for this arm.
+        let arrow = find_top_fat_arrow(f.tokens, f.info, i, close)
+        if arrow == NO_PAIR {
+            fmt_range(mut f, i, close, true)
+            break
+        }
+        // Emit pattern + optional `if` guard + `=>`.
+        fmt_range(mut f, i, arrow + 1, false)
+
+        // Find end of arm body (next top-level `,` or newline that begins the next arm).
+        let body_start = arrow + 1
+        let body_end = find_match_arm_body_end(f.src, f.tokens, f.info, body_start, close)
+        fmt_range(mut f, body_start, body_end, true)
+
+        let next_i = body_end
+        if next_i < close && f.tokens[next_i].kind is .Comma {
+            next_i += 1
+        }
+        if next_i < close && f.tokens[next_i].is_comment() && f.tokens[next_i].newlines_before == 0 {
+            write_tok(mut f, next_i)
+            next_i += 1
+        }
+        emitted = true
+        i = next_i
+    }
+
+    write_nl(mut f)
+    f.indent -= 1
+    write_tok(mut f, close)
+}
+
+priv fn find_top_fat_arrow(tokens: [Token], info: LayoutInfo, lo: u64, hi: u64) -> u64 {
+    let i = lo
+    while i < hi {
+        let k = tokens[i].kind
+        if k is .LParen | .LBracket | .LBrace {
+            let m = info.pair[i]
+            if m != NO_PAIR && m < hi {
+                i = m + 1
+                continue
+            }
+        }
+        if k is .FatArrow {
+            return i
+        }
+        i += 1
+    }
+    NO_PAIR
+}
+
+priv fn find_match_arm_body_end(src: str, tokens: [Token], info: LayoutInfo, lo: u64, hi: u64) -> u64 {
+    let i = lo
+    let prev = NO_PAIR
+    while i < hi {
+        let tok = tokens[i]
+        if tok.is_comment() {
+            return i
+        }
+        if tok.kind is .Comma {
+            return i
+        }
+        if i > lo && tok.newlines_before > 0 && is_stmt_boundary(src, tokens, info, i, prev) {
+            return i
+        }
+        if tok.kind is .LParen | .LBracket | .LBrace {
+            let m = info.pair[i]
+            if m != NO_PAIR && m < hi {
+                prev = m
+                i = m + 1
+                continue
+            }
+        }
+        prev = i
+        i += 1
+    }
+    hi
+}
+
+/// Formats a Blood brace closure `{ x, mut y => body }`.
+priv fn fmt_closure_brace(
+    mut f: Fmt,
+    open: u64,
+    close: u64,
+    has_comments: bool,
+    was_multiline: bool,
+    too_wide: bool,
+) {
+    let arrow = find_top_fat_arrow(f.tokens, f.info, open + 1, close)
+    if arrow == NO_PAIR {
+        write_tok(mut f, open)
+        fmt_range(mut f, open + 1, close, false)
+        write_tok(mut f, close)
+        return
+    }
+    let body_lo = arrow + 1
+    let multi = brace_has_multi_stmts(f.tokens, f.info.pair, arrow, close)
+    let has_cf = range_has_control_flow(f.src, f.tokens, arrow, close)
+    let expand = has_comments
+        || was_multiline
+        || too_wide
+        || (f.cfg.expand_semicolons && multi)
+        || has_cf
+
+    write_tok(mut f, open)
+    fmt_range(mut f, open + 1, arrow + 1, false)
+    if expand {
+        write_nl(mut f)
+        f.indent += 1
+        fmt_statements(mut f, body_lo, close, false)
+        write_nl(mut f)
+        f.indent -= 1
+        write_tok(mut f, close)
+    } else {
+        fmt_range(mut f, body_lo, close, false)
+        write_tok(mut f, close)
+    }
+}

@@ -1,0 +1,844 @@
+/// Structural analysis of Blood token streams: bracket pairs, generic angle brackets,
+/// brace block classification, spacing rules, and single-line width measurement.
+namespace blood_fmt
+
+@derive(Copy, Eq, Show)
+pub enum BraceKind {
+    Empty
+    DeclBody
+    MatchBody
+    StructLit
+    SetList
+    Closure
+    Block
+}
+
+/// Precomputed structural metadata parallel to `tokens`.
+pub struct LayoutInfo {
+    /// For every `(`, `[`, `{` (and closing `)`, `]`, `}`), the index of its matching partner,
+    /// or `std.u64.MAX` if unmatched.
+    pub pair: Vec<u64>
+    /// Whether token `i` is a generic `<` or `>` (not a comparison operator).
+    pub is_generic_angle: Vec<bool>
+    /// Classified kind for every `{` token (`.Block` for non-`{` tokens).
+    pub brace_kind: Vec<BraceKind>
+}
+
+pub const NO_PAIR: u64 = std.u64.MAX
+
+/// Builds bracket pairs, generic angle flags, and brace classifications for `tokens`.
+pub fn analyze(src: str, tokens: [Token]) -> LayoutInfo {
+    let n = tokens.len()
+    let pair = compute_pairs(tokens)
+    let is_generic_angle = compute_generic_angles(src, tokens, pair)
+    let brace_kind = Vec.filled<BraceKind>(n, .Block)
+    let i: u64 = 0
+    while i < n {
+        if tokens[i].kind is .LBrace {
+            let close = pair[i]
+            if close != NO_PAIR {
+                brace_kind[i] = classify_brace(src, tokens, pair, is_generic_angle, i, close)
+            }
+        }
+        i += 1
+    }
+    LayoutInfo { pair, is_generic_angle, brace_kind }
+}
+
+/// Matches every `(`, `[`, `{` with its closing delimiter in O(N).
+priv fn compute_pairs(tokens: [Token]) -> Vec<u64> {
+    let n = tokens.len()
+    let pair = Vec.filled<u64>(n, NO_PAIR)
+    let stack: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        let k = tokens[i].kind
+        if k is .LParen | .LBracket | .LBrace {
+            stack.push(i)
+        } else if k is .RParen | .RBracket | .RBrace {
+            while stack.len() > 0 {
+                let top = stack[stack.len() - 1]
+                let tk = tokens[top].kind
+                let matches = (tk is .LParen && k is .RParen)
+                    || (tk is .LBracket && k is .RBracket)
+                    || (tk is .LBrace && k is .RBrace)
+                let _ = (try stack.pop()).ok()
+                if matches {
+                    pair[top] = i
+                    pair[i] = top
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    pair
+}
+
+/// Finds the previous non-comment token index before `idx`, or `NO_PAIR`.
+pub fn prev_code(tokens: [Token], idx: u64) -> u64 {
+    let i = idx
+    while i > 0 {
+        i -= 1
+        if !tokens[i].is_comment() {
+            return i
+        }
+    }
+    NO_PAIR
+}
+
+/// Finds the next non-comment token index after `idx`, or `NO_PAIR`.
+pub fn next_code(tokens: [Token], idx: u64) -> u64 {
+    let n = tokens.len()
+    let i = idx + 1
+    while i < n {
+        if !tokens[i].is_comment() {
+            return i
+        }
+        i += 1
+    }
+    NO_PAIR
+}
+
+/// Returns whether `word` is a control/expression keyword that cannot precede `<T>`.
+priv fn is_non_generic_kw(word: view str) -> bool {
+    word == "if"
+        || word == "else"
+        || word == "while"
+        || word == "for"
+        || word == "in"
+        || word == "return"
+        || word == "break"
+        || word == "continue"
+        || word == "match"
+        || word == "let"
+        || word == "assert"
+        || word == "fail"
+        || word == "is"
+        || word == "as"
+}
+
+/// Returns whether `word` is an item keyword whose header can take `<T>`.
+priv fn is_decl_generic_kw(word: view str) -> bool {
+    word == "impl"
+        || word == "fn"
+        || word == "struct"
+        || word == "enum"
+        || word == "trait"
+        || word == "type"
+}
+
+/// Scans forward from a `<` at `open` to find a balanced generic `>` if every inner token is
+/// type-syntax valid. Returns the index of `>` or `NO_PAIR`.
+priv fn find_generic_close(src: str, tokens: [Token], pair: [u64], open: u64) -> u64 {
+    let n = tokens.len()
+    let depth: u64 = 1
+    let i = open + 1
+    while i < n {
+        let tok = tokens[i]
+        let k = tok.kind
+        if k is .Lt {
+            depth += 1
+            i += 1
+        } else if k is .Gt {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+            i += 1
+        } else if k is .GtGt {
+            if depth <= 2 {
+                return NO_PAIR
+            }
+            depth -= 2
+            i += 1
+        } else if k is .LParen | .LBracket {
+            let close = pair[i]
+            if close == NO_PAIR {
+                return NO_PAIR
+            }
+            i = close + 1
+        } else if k is .Ident | .Dot | .Comma | .Colon | .Plus | .Eq | .Question | .Arrow | .Number | .Star {
+            if k is .Ident {
+                let w = tok.text(src)
+                if w == "return" || w == "let" || w == "if" || w == "else" || w == "while" || w == "for" || w == "match" {
+                    return NO_PAIR
+                }
+            }
+            i += 1
+        } else if tok.is_comment() {
+            i += 1
+        } else {
+            return NO_PAIR
+        }
+    }
+    NO_PAIR
+}
+
+/// Identifies generic `< ... >` angle brackets vs comparison `<` / `>`.
+priv fn compute_generic_angles(src: str, tokens: [Token], pair: [u64]) -> Vec<bool> {
+    let n = tokens.len()
+    let flags = Vec.filled<bool>(n, false)
+    let i: u64 = 0
+    while i < n {
+        if tokens[i].kind is .Lt && !flags[i] {
+            let prev = prev_code(tokens, i)
+            if prev != NO_PAIR && tokens[prev].kind is .Ident {
+                let pw = tokens[prev].text(src)
+                let allowed_prev = !is_non_generic_kw(pw)
+                    && (!tokens[i].space_before || is_decl_generic_kw(pw))
+                if allowed_prev {
+                    let close = find_generic_close(src, tokens, pair, i)
+                    if close != NO_PAIR {
+                        let after = next_code(tokens, close)
+                        let valid_after = after == NO_PAIR || is_valid_after_generic(src, tokens[after])
+                        if valid_after {
+                            mark_generic_range(tokens, i, close, mut flags)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    flags
+}
+
+priv fn is_valid_after_generic(src: str, tok: Token) -> bool {
+    if tok.newlines_before > 0 {
+        return true
+    }
+    match tok.kind {
+        .LParen | .RParen | .LBrace | .RBrace | .RBracket | .Comma | .Semi | .Colon | .Dot | .Eq | .Gt | .Arrow | .Question | .Plus => true
+        .Ident => {
+            let w = tok.text(src)
+            w == "from" || w == "needs" || w == "fails" || w == "where" || w == "requires" || w == "ensures" || w == "is" || w == "else"
+        }
+        _ => false
+    }
+}
+
+priv fn mark_generic_range(tokens: [Token], open: u64, close: u64, mut flags: Vec<bool>) {
+    let i = open
+    while i <= close {
+        if tokens[i].kind is .Lt | .Gt {
+            flags[i] = true
+        }
+        i += 1
+    }
+}
+
+/// Classifies the `{` at `open` (matching `}` at `close`).
+priv fn classify_brace(
+    src: str,
+    tokens: [Token],
+    pair: [u64],
+    is_generic_angle: [bool],
+    open: u64,
+    close: u64,
+) -> BraceKind {
+    // Check if empty (no non-comment tokens inside).
+    let first = next_code(tokens, open)
+    if first == NO_PAIR || first >= close {
+        return .Empty
+    }
+
+    // Check preceding header tokens to recognize `match`, `struct`/`enum`/`trait`/`service`/`layer`/`impl`,
+    // `needs`/`fails`/`provide`, and struct literals.
+    let head = header_keyword_for_brace(src, tokens, pair, is_generic_angle, open)
+    if head == "match" {
+        return .MatchBody
+    }
+    if head == "struct" || head == "enum" || head == "trait" || head == "service" || head == "layer" || head == "impl" {
+        return .DeclBody
+    }
+    if head == "needs" || head == "fails" || head == "provide_set" {
+        return .SetList
+    }
+
+    // Check if closure `{ params => ... }` or `{ => ... }` at top level of this brace.
+    if brace_is_closure(tokens, pair, open, close) {
+        return .Closure
+    }
+
+    // Check if struct literal `Name { field: val, ... }` or `.Variant { field, .. }`.
+    if brace_is_struct_lit(src, tokens, pair, is_generic_angle, open, close) {
+        return .StructLit
+    }
+
+    .Block
+}
+
+/// Walks backwards from `{` over its declaration/control header to find the introducing keyword.
+priv fn header_keyword_for_brace(
+    src: str,
+    tokens: [Token],
+    pair: [u64],
+    is_generic_angle: [bool],
+    open: u64,
+) -> str {
+    let prev = prev_code(tokens, open)
+    if prev == NO_PAIR {
+        return ""
+    }
+    // Immediate keyword right before `{`: `needs {`, `fails {`, `provide {`, `else {`, `loop {`, `try {`, `catch {`.
+    if tokens[prev].kind is .Ident {
+        let w = tokens[prev].text(src)
+        if w == "needs" || w == "fails" {
+            return w.to_owned()
+        }
+        if w == "provide" {
+            return "provide_set"
+        }
+        if w == "else" || w == "loop" || w == "try" || w == "catch" || w == "scope" || w == "fork" || w == "race" || w == "race_ok" || w == "all" || w == "quote" {
+            return "block"
+        }
+    }
+
+    // Walk backward across tokens on the header (stopping at `{`, `}`, `;`, `=>`, or a previous
+    // statement's newline outside parens/angles).
+    let i = prev
+    let angle_depth: u64 = 0
+    let steps: u64 = 0
+    while steps < 64 {
+        steps += 1
+        let k = tokens[i].kind
+        if k is .RParen | .RBracket {
+            let m = pair[i]
+            if m == NO_PAIR || m == 0 {
+                break
+            }
+            i = prev_code(tokens, m)
+            if i == NO_PAIR {
+                break
+            }
+            continue
+        }
+        if k is .Gt && is_generic_angle[i] {
+            angle_depth += 1
+        } else if k is .Lt && is_generic_angle[i] && angle_depth > 0 {
+            angle_depth -= 1
+        } else if angle_depth == 0 {
+            if k is .LBrace | .RBrace | .Semi | .FatArrow | .Eq {
+                break
+            }
+            if k is .Ident {
+                let w = tokens[i].text(src)
+                if w == "match" {
+                    return "match"
+                }
+                if w == "struct" || w == "enum" || w == "trait" || w == "service" || w == "layer" || w == "impl" {
+                    return w.to_owned()
+                }
+                if w == "fn" || w == "test" || w == "if" || w == "while" || w == "for" || w == "loop" || w == "prop" || w == "else" {
+                    return "block"
+                }
+            }
+        }
+        if tokens[i].newlines_before > 0 && angle_depth == 0 {
+            // Stop at line boundary unless previous line ended with `,` or `:`.
+            let p2 = prev_code(tokens, i)
+            if p2 == NO_PAIR {
+                break
+            }
+            if !(tokens[p2].kind is .Comma | .Colon | .Plus) {
+                break
+            }
+        }
+        let p = prev_code(tokens, i)
+        if p == NO_PAIR {
+            break
+        }
+        i = p
+    }
+    ""
+}
+
+/// Checks if `{ ... }` begins with a Blood brace-closure header: `{ => ... }` or `{ x, mut y => ... }`.
+priv fn brace_is_closure(tokens: [Token], pair: [u64], open: u64, close: u64) -> bool {
+    let i = open + 1
+    let seen_tokens: u64 = 0
+    while i < close && seen_tokens < 48 {
+        let tok = tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        let k = tok.kind
+        if k is .FatArrow {
+            return true
+        }
+        if k is .Semi | .LBrace | .RBrace {
+            return false
+        }
+        if k is .LParen | .LBracket {
+            let m = pair[i]
+            if m == NO_PAIR || m >= close {
+                return false
+            }
+            i = m + 1
+            seen_tokens += 1
+            continue
+        }
+        if tok.newlines_before > 0 && seen_tokens > 0 {
+            return false
+        }
+        if !(k is .Ident | .Comma | .Colon | .Dot | .Lt | .Gt | .Arrow | .Amp | .Question) {
+            return false
+        }
+        seen_tokens += 1
+        i += 1
+    }
+    false
+}
+
+/// Checks if `{ ... }` is a struct/record literal (e.g. `Pos { line: 0, col: 0 }`, `Package { ... }`).
+priv fn brace_is_struct_lit(
+    src: str,
+    tokens: [Token],
+    pair: [u64],
+    is_generic_angle: [bool],
+    open: u64,
+    close: u64,
+) -> bool {
+    let prev = prev_code(tokens, open)
+    if prev == NO_PAIR {
+        return false
+    }
+    let pk = tokens[prev].kind
+    let head_looks_like_type = false
+    if pk is .Gt && is_generic_angle[prev] {
+        head_looks_like_type = true
+    } else if pk is .Ident {
+        let w = tokens[prev].text(src)
+        if w.len() > 0 {
+            let first_ch = w.byte(0)
+            if first_ch >= 'A' && first_ch <= 'Z' {
+                head_looks_like_type = true
+            }
+        }
+    }
+    if !head_looks_like_type {
+        return false
+    }
+
+    // Verify top-level contents look like struct fields (`ident: ...`, `ident,`, `..base`, `..`),
+    // not statements (`let`, `return`, `if`, `for`, `while`, `match`, `;`, `=>`) or bare calls `f(x)`.
+    let i = open + 1
+    let saw_colon_or_spread = false
+    let saw_shorthand_field = false
+    while i < close {
+        let tok = tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        let k = tok.kind
+        if k is .LParen | .LBracket | .LBrace {
+            if !saw_colon_or_spread {
+                return false
+            }
+            let m = pair[i]
+            if m == NO_PAIR || m >= close {
+                return false
+            }
+            i = m + 1
+            continue
+        }
+        if k is .Semi | .FatArrow | .Eq | .PlusEq | .MinusEq | .StarEq | .SlashEq {
+            if !saw_colon_or_spread {
+                return false
+            }
+        }
+        if k is .Semi | .FatArrow {
+            return false
+        }
+        if k is .Colon | .DotDot {
+            saw_colon_or_spread = true
+        }
+        if k is .Ident {
+            let w = tok.text(src)
+            if w == "let" || w == "return" || w == "for" || w == "while" || w == "loop" || w == "match" || w == "assert" || w == "defer" || w == "errdefer" || w == "if" || w == "break" || w == "continue" || w == "fail" {
+                return false
+            }
+            // Bare shorthand field must be followed by `,`, `}`, or newline (not `(` or `.` or `=`).
+            let nxt = next_code(tokens, i)
+            if nxt != NO_PAIR && nxt <= close {
+                let nk = tokens[nxt].kind
+                if nk is .Comma | .RBrace || tokens[nxt].newlines_before > 0 {
+                    saw_shorthand_field = true
+                }
+            }
+        }
+        i += 1
+    }
+    saw_colon_or_spread || saw_shorthand_field
+}
+
+/// Counts top-level comma/newline-separated fields in a struct literal or decl body `[open+1..close)`.
+pub fn count_brace_items(tokens: [Token], pair: [u64], open: u64, close: u64) -> u64 {
+    let count: u64 = 0
+    let in_item = false
+    let i = open + 1
+    while i < close {
+        let tok = tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        if tok.kind is .Comma {
+            if in_item {
+                count += 1
+                in_item = false
+            }
+            i += 1
+            continue
+        }
+        if in_item && tok.newlines_before > 0 {
+            count += 1
+            in_item = false
+        }
+        in_item = true
+        if tok.kind is .LParen | .LBracket | .LBrace {
+            let m = pair[i]
+            if m != NO_PAIR && m < close {
+                i = m + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    if in_item {
+        count += 1
+    }
+    count
+}
+
+/// Checks if a token range `[lo..hi)` contains any comments.
+pub fn range_has_comment(tokens: [Token], lo: u64, hi: u64) -> bool {
+    let i = lo
+    while i < hi {
+        if tokens[i].is_comment() {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Checks if a token range `[lo..hi)` contains any newline between tokens.
+pub fn range_has_newline(tokens: [Token], lo: u64, hi: u64) -> bool {
+    let i = lo + 1
+    while i < hi {
+        if tokens[i].newlines_before > 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Checks if a brace range `(open..close)` has a top-level semicolon or multiple statements.
+pub fn brace_has_multi_stmts(tokens: [Token], pair: [u64], open: u64, close: u64) -> bool {
+    let stmts: u64 = 0
+    let in_stmt = false
+    let i = open + 1
+    while i < close {
+        let tok = tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        if tok.kind is .Semi {
+            if in_stmt {
+                stmts += 1
+                in_stmt = false
+            }
+            i += 1
+            continue
+        }
+        if in_stmt && tok.newlines_before > 0 {
+            stmts += 1
+            in_stmt = false
+        }
+        in_stmt = true
+        if tok.kind is .LParen | .LBracket | .LBrace {
+            let m = pair[i]
+            if m != NO_PAIR && m < close {
+                i = m + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    if in_stmt {
+        stmts += 1
+    }
+    stmts > 1
+}
+
+/// Checks if a range `(open..close)` contains a top-level `if`/`else`/`match`/`for`/`while`/`loop`.
+pub fn range_has_control_flow(src: str, tokens: [Token], open: u64, close: u64) -> bool {
+    let i = open + 1
+    while i < close {
+        if tokens[i].kind is .Ident {
+            let w = tokens[i].text(src)
+            if w == "if" || w == "match" || w == "for" || w == "while" || w == "loop" {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Determines whether a space should be placed between `prev` and `cur` on the same line.
+pub fn needs_space_between(
+    src: str,
+    tokens: [Token],
+    info: LayoutInfo,
+    prev_idx: u64,
+    cur_idx: u64,
+) -> bool {
+    let prev = tokens[prev_idx]
+    let cur = tokens[cur_idx]
+    let pk = prev.kind
+    let ck = cur.kind
+
+    // Comments always have 1 space before them when inline.
+    if cur.is_comment() {
+        return true
+    }
+
+    // Tagged string literals like `b"foo"` or `re"..."` stay glued when originally adjacent.
+    if pk is .Ident && (ck is .String | .RawString | .MultiString) && !cur.space_before {
+        return false
+    }
+
+    // Never space after `(`, `[`, `@`, `!`, `~`, `$`.
+    if pk is .LParen | .LBracket | .At | .Bang | .Tilde | .Dollar {
+        return false
+    }
+    // Never space before `)`, `]`, `,`, `;`, `:`, `?`.
+    if ck is .RParen | .RBracket | .Comma | .Semi | .Colon | .Question {
+        return false
+    }
+
+    // Generic `<` and `>`: no space inside `Vec<T>`, `Map<K, V>`, `fn f<T>()`.
+    if pk is .Lt && info.is_generic_angle[prev_idx] {
+        return false
+    }
+    if ck is .Gt && info.is_generic_angle[cur_idx] {
+        return false
+    }
+    if ck is .Lt && info.is_generic_angle[cur_idx] {
+        // `impl<T>`, `Vec<T>`, `fn foo<T>` — no space before `<`.
+        return false
+    }
+    if pk is .Gt && info.is_generic_angle[prev_idx] {
+        // `Vec<T>(x)` or `Vec<T>.new()` has no space; `x: Vec<T> = ...` or `Vec<T> {` has space.
+        if ck is .LParen | .Dot | .Gt {
+            return false
+        }
+        return true
+    }
+
+    // Member dot vs leading-dot `.Variant`.
+    if pk is .Dot {
+        return false
+    }
+    if ck is .Dot {
+        // Keep space for leading-dot variant `.Some(x)` after keywords/operators/punctuation,
+        // or if original had a space and prev is not a closing expr that takes member access.
+        if pk is .Ident {
+            let pw = prev.text(src)
+            if is_leading_dot_predecessor(pw) {
+                return true
+            }
+            if cur.space_before {
+                return true
+            }
+            return false
+        }
+        if pk is .RParen | .RBracket | .RBrace | .Number | .String | .RawString | .MultiString | .Char | .Question {
+            return false
+        }
+        if pk is .LBrace | .Comma | .Semi | .Colon | .Eq | .FatArrow | .Arrow | .Pipe | .AmpAmp | .PipePipe | .QuestionQuestion | .EqEq | .NotEq {
+            return true
+        }
+        return cur.space_before
+    }
+
+    // Ranges `0..n`, `1..=n`, `..base`, `{ .. }`.
+    if pk is .DotDot | .DotDotEq {
+        // `{ .. }` has space before `}` (handled below); `..base` / `0..n` has no space after `..`.
+        if ck is .RBrace {
+            return true
+        }
+        return false
+    }
+    if ck is .DotDot | .DotDotEq {
+        if pk is .LBrace | .Comma {
+            return true
+        }
+        return false
+    }
+
+    // `(` and `[` directly after callee/type/index have no space; after control keywords or operators have space.
+    if ck is .LParen {
+        if pk is .Ident {
+            let pw = prev.text(src)
+            return is_keyword_with_space_before_paren(pw)
+        }
+        if pk is .RParen | .RBracket | .Question {
+            return false
+        }
+        return true
+    }
+    if ck is .LBracket {
+        if pk is .Ident {
+            let pw = prev.text(src)
+            return is_keyword_with_space_before_bracket(pw)
+        }
+        if pk is .RParen | .RBracket | .RBrace | .Question {
+            return false
+        }
+        return true
+    }
+
+    // Empty `{}` has no internal space; non-empty inline `{ x }` has spaces inside.
+    if pk is .LBrace {
+        return !(ck is .RBrace)
+    }
+    if ck is .RBrace {
+        return true
+    }
+    if ck is .LBrace {
+        return true
+    }
+
+    // Unary `-`, `&`, `*`: no space after unary prefix operator.
+    if pk is .Minus && is_unary_minus(src, tokens, info, prev_idx) {
+        return false
+    }
+    if pk is .Amp && is_unary_prefix(src, tokens, info, prev_idx) {
+        return false
+    }
+    if pk is .Star && is_unary_prefix(src, tokens, info, prev_idx) {
+        return false
+    }
+    // `T: ?Discard`: no space between `?` and `Discard`.
+    if pk is .Question && ck is .Ident {
+        let pp = prev_code(tokens, prev_idx)
+        if pp != NO_PAIR && (tokens[pp].kind is .Colon | .Plus) {
+            return false
+        }
+    }
+
+    // Everything else (identifiers, keywords, binary operators, `,`, `:`, `=>`, `->`, `=`, etc.) gets 1 space.
+    true
+}
+
+priv fn is_leading_dot_predecessor(word: view str) -> bool {
+    word == "is"
+        || word == "return"
+        || word == "break"
+        || word == "fail"
+        || word == "if"
+        || word == "else"
+        || word == "match"
+        || word == "in"
+        || word == "move"
+        || word == "mut"
+        || word == "try"
+        || word == "assert"
+        || word == "where"
+}
+
+priv fn is_keyword_with_space_before_paren(word: view str) -> bool {
+    word == "if"
+        || word == "else"
+        || word == "while"
+        || word == "for"
+        || word == "in"
+        || word == "return"
+        || word == "break"
+        || word == "match"
+        || word == "let"
+        || word == "assert"
+        || word == "fail"
+        || word == "is"
+        || word == "as"
+        || word == "move"
+        || word == "mut"
+        || word == "try"
+        || word == "loop"
+}
+
+priv fn is_keyword_with_space_before_bracket(word: view str) -> bool {
+    word == "in"
+        || word == "return"
+        || word == "break"
+        || word == "if"
+        || word == "else"
+        || word == "match"
+        || word == "assert"
+        || word == "fail"
+        || word == "move"
+        || word == "mut"
+        || word == "view"
+        || word == "is"
+        || word == "as"
+}
+
+pub fn is_unary_minus(src: str, tokens: [Token], info: LayoutInfo, idx: u64) -> bool {
+    is_unary_prefix(src, tokens, info, idx)
+}
+
+priv fn is_unary_prefix(src: str, tokens: [Token], info: LayoutInfo, idx: u64) -> bool {
+    let prev = prev_code(tokens, idx)
+    if prev == NO_PAIR {
+        return true
+    }
+    let pk = tokens[prev].kind
+    match pk {
+        .LParen | .LBracket | .LBrace | .Comma | .Semi | .Colon | .Eq | .FatArrow | .Arrow
+        | .DotDot | .DotDotEq | .Plus | .Minus | .Star | .Slash | .Percent
+        | .EqEq | .NotEq | .Lt | .LtEq | .Gt | .GtEq | .AmpAmp | .PipePipe | .QuestionQuestion
+        | .Amp | .Pipe | .Caret | .LtLt | .GtGt | .Bang | .Tilde
+        | .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq | .AmpEq | .PipeEq | .CaretEq | .LtLtEq | .GtGtEq => {
+            if pk is .Gt && info.is_generic_angle[prev] {
+                false
+            } else {
+                true
+            }
+        }
+        .Ident => is_leading_dot_predecessor(tokens[prev].text(src))
+        _ => false
+    }
+}
+
+/// Estimates the flat single-line column width of `tokens[lo..hi)` (inclusive of spacing,
+/// returning `std.u64.MAX` if any token inside is a comment or multiline string).
+pub fn flat_width(src: str, tokens: [Token], info: LayoutInfo, lo: u64, hi: u64) -> u64 {
+    let w: u64 = 0
+    let prev_idx = NO_PAIR
+    let i = lo
+    while i < hi {
+        let tok = tokens[i]
+        if tok.is_comment() || tok.kind is .MultiString {
+            return std.u64.MAX
+        }
+        if tok.kind is .Semi {
+            i += 1
+            continue
+        }
+        if prev_idx != NO_PAIR && needs_space_between(src, tokens, info, prev_idx, i) {
+            w += 1
+        }
+        w += tok.hi - tok.lo
+        prev_idx = i
+        i += 1
+    }
+    w
+}

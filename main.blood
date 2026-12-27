@@ -1,0 +1,261 @@
+/// CLI entry point for `blood-fmt`: formats `.blood` files, directories, or stdin.
+namespace blood_fmt
+
+pub const VERSION: str = "blood-fmt 0.1.0"
+
+priv struct CliOpts {
+    check: bool = false
+    diff: bool = false
+    stdout: bool = false
+    stdin: bool = false
+    config_path: str = ""
+    max_width: u64 = 0
+    indent_width: u64 = 0
+    show_help: bool = false
+    show_version: bool = false
+    paths: Vec<str> = []
+}
+
+priv fn help_text() -> str {
+    "blood-fmt 0.1.0 — vertical-first code formatter for Blood\n\n"
+        .concat("Usage:\n")
+        .concat("  blood-fmt [OPTIONS] [PATH...]\n\n")
+        .concat("Options:\n")
+        .concat("  --check             Exit 1 if any file would be reformatted (do not write)\n")
+        .concat("  --diff              Print unified diff of changes (do not write)\n")
+        .concat("  --stdout            Write formatted output to stdout instead of modifying files\n")
+        .concat("  --stdin             Read source from stdin and write formatted output to stdout\n")
+        .concat("  --max-width N       Target maximum column width (default: 120)\n")
+        .concat("  --indent N          Spaces per indent level (default: 4)\n")
+        .concat("  --config PATH       Path to blood-fmt.json config file\n")
+        .concat("  -h, --help          Show this help message\n")
+        .concat("  -V, --version       Show version\n")
+}
+
+priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
+    let opts = CliOpts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+        } else if a == "-V" || a == "--version" {
+            opts.show_version = true
+        } else if a == "--check" {
+            opts.check = true
+        } else if a == "--diff" {
+            opts.diff = true
+        } else if a == "--stdout" {
+            opts.stdout = true
+        } else if a == "--stdin" || a == "-" {
+            opts.stdin = true
+        } else if a == "--max-width" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --max-width")
+            }
+            i += 1
+            let n = (try std.num.parse_u64(args[i])).ok() ?? return .Err("invalid --max-width: ${args[i]}")
+            if n < 40 || n > 400 {
+                return .Err("--max-width must be between 40 and 400")
+            }
+            opts.max_width = n
+        } else if a.starts_with("--max-width=") {
+            let val = a[12..a.len()].clone()
+            let n = (try std.num.parse_u64(val)).ok() ?? return .Err("invalid --max-width: $val")
+            if n < 40 || n > 400 {
+                return .Err("--max-width must be between 40 and 400")
+            }
+            opts.max_width = n
+        } else if a == "--indent" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --indent")
+            }
+            i += 1
+            let n = (try std.num.parse_u64(args[i])).ok() ?? return .Err("invalid --indent: ${args[i]}")
+            if n < 1 || n > 8 {
+                return .Err("--indent must be between 1 and 8")
+            }
+            opts.indent_width = n
+        } else if a == "--config" {
+            if i + 1 >= args.len() {
+                return .Err("missing value for --config")
+            }
+            i += 1
+            opts.config_path = args[i].clone()
+        } else if a.starts_with("-") {
+            return .Err("unknown option: $a (try `blood-fmt --help`)")
+        } else {
+            opts.paths.push(a.clone())
+        }
+        i += 1
+    }
+    .Ok(opts)
+}
+
+priv fn load_config(opts: CliOpts) -> Result<Config, str> needs { std.sys.Fs } {
+    let cfg = Config.default()
+    let cfg_path = if opts.config_path != "" {
+        opts.config_path.clone()
+    } else if std.sys.Fs.exists("blood-fmt.json") ?? false {
+        "blood-fmt.json"
+    } else {
+        ""
+    }
+    if cfg_path != "" {
+        let text = try { std.sys.Fs.read_text(cfg_path)? } catch {
+            std.sys.IoError { .. } => return .Err("cannot read config file: $cfg_path")
+            std.Malformed { .. } => return .Err("invalid UTF-8 in config file: $cfg_path")
+        }
+        cfg = try { Config.from_json(text)? } catch {
+            std.json.Bad { .. } => return .Err("invalid JSON in config file: $cfg_path")
+        }
+    }
+    if opts.max_width > 0 {
+        cfg.max_width = opts.max_width
+    }
+    if opts.indent_width > 0 {
+        cfg.indent_width = opts.indent_width
+    }
+    .Ok(cfg)
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "build" || name == "target" || name == "node_modules"
+}
+
+priv fn collect_blood_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(root)).ok()
+    if entries is .None {
+        if root.ends_with(".blood") {
+            out.push(root.clone())
+        }
+        return
+    }
+    let .Some(list) = entries else { return }
+    for entry in list {
+        let name = entry.name
+        let child = std.path.join(root, name)
+        if entry.kind is .Dir {
+            if !should_skip_dir(name) {
+                collect_blood_files(child, mut out)
+            }
+        } else if name.ends_with(".blood") {
+            out.push(child)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli()
+    }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let opts = match parse_cli(args) {
+        .Ok(o) => o
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("blood-fmt: $msg")
+            return 2
+        }
+    }
+    if opts.show_help {
+        let _ = (try std.sys.Stdio.write_out(help_text())).ok()
+        return 0
+    }
+    if opts.show_version {
+        let _ = (try std.sys.Stdio.write_out("$VERSION\n")).ok()
+        return 0
+    }
+    let cfg = match load_config(opts) {
+        .Ok(c) => c
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("blood-fmt: $msg")
+            return 2
+        }
+    }
+
+    if opts.stdin {
+        let raw = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood-fmt: failed reading stdin")
+                return 2
+            }
+        }
+        let src = try { raw.to_str()? } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("blood-fmt: stdin is not valid UTF-8")
+                return 2
+            }
+        }
+        let formatted = format_source(src, cfg)
+        if opts.check {
+            return if formatted == src { 0 } else { 1 }
+        }
+        if opts.diff {
+            let d = unified_diff("<stdin>", src, formatted)
+            let _ = (try std.sys.Stdio.write_out(d)).ok()
+            return if formatted == src { 0 } else { 1 }
+        }
+        let _ = (try std.sys.Stdio.write_out(formatted)).ok()
+        return 0
+    }
+
+    let targets: Vec<str> = if opts.paths.len() == 0 { ["."] } else { opts.paths.clone() }
+    let files: Vec<str> = []
+    for t in targets {
+        collect_blood_files(t, mut files)
+    }
+    files.sort()
+
+    if files.len() == 0 {
+        std.sys.Stdio.eprintln("blood-fmt: no .blood files found")
+        return 0
+    }
+
+    let changed_count: u64 = 0
+    let error_count: u64 = 0
+    for path in files {
+        let src = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood-fmt: cannot read $path")
+                error_count += 1
+                continue
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("blood-fmt: invalid UTF-8 in $path")
+                error_count += 1
+                continue
+            }
+        }
+        let formatted = format_source(src, cfg)
+        if opts.stdout {
+            let _ = (try std.sys.Stdio.write_out(formatted)).ok()
+            continue
+        }
+        if formatted != src {
+            changed_count += 1
+            if opts.diff {
+                let d = unified_diff(path, src, formatted)
+                let _ = (try std.sys.Stdio.write_out(d)).ok()
+            } else if opts.check {
+                let _ = (try std.sys.Stdio.write_out("would reformat: $path\n")).ok()
+            } else {
+                let wr = try std.sys.write_text(path, formatted)
+                if wr.is_err() {
+                    std.sys.Stdio.eprintln("blood-fmt: cannot write $path")
+                    error_count += 1
+                }
+            }
+        }
+    }
+
+    if error_count > 0 {
+        return 2
+    }
+    if (opts.check || opts.diff) && changed_count > 0 {
+        return 1
+    }
+    0
+}

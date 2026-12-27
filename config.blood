@@ -1,0 +1,72 @@
+/// Formatting configuration and JSON loader for `blood-fmt`.
+namespace blood_fmt
+
+/// Configuration controlling vertical-first layout and line-width budgets (tuneable via `blood-fmt.json`).
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// Target maximum column width before wrapping lists, conditions, and expressions (default: 120).
+    pub max_width: u64 = 120
+    /// Number of spaces per indentation level (default: 4).
+    pub indent_width: u64 = 4
+    /// Maximum consecutive blank lines preserved between items/statements (default: 1).
+    pub max_blank_lines: u64 = 1
+    /// Always expand semicolon-chained statements inside blocks onto separate vertical lines.
+    pub expand_semicolons: bool = true
+    /// Expand inline multi-branch `if`/`else if`/`else` chains and statement `if` blocks vertically.
+    pub expand_multi_branch_if: bool = true
+    /// Minimum field count at which struct literals always expand vertically (0 disables count cap).
+    pub struct_lit_multiline_fields: u64 = 3
+    /// Minimum member count at which `struct`/`enum` declarations expand vertically.
+    pub decl_multiline_members: u64 = 2
+    /// Strip legacy trailing semicolons (e.g. `namespace foo;` -> `namespace foo`, per Blood style guide).
+    pub strip_semicolons: bool = true
+    /// Emit trailing commas in multiline parenthesized and bracketed lists.
+    pub trailing_comma: bool = true
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+/// Parses a `blood-fmt.json` config string on top of `Config.default()`.
+pub fn Config.from_json(text: str) -> Config fails { std.json.Bad } {
+    let cfg = Config.default()
+    let c = std.json.Cursor.new(text)
+    if (try c.field("max_width")).ok() is .Some(v) {
+        let n = v.as_u64()?
+        if n >= 40 && n <= 400 {
+            cfg.max_width = n
+        }
+    }
+    if (try c.field("indent_width")).ok() is .Some(v) {
+        let n = v.as_u64()?
+        if n >= 1 && n <= 8 {
+            cfg.indent_width = n
+        }
+    }
+    if (try c.field("max_blank_lines")).ok() is .Some(v) {
+        let n = v.as_u64()?
+        if n <= 4 {
+            cfg.max_blank_lines = n
+        }
+    }
+    if (try c.field("expand_semicolons")).ok() is .Some(v) {
+        cfg.expand_semicolons = v.as_bool()?
+    }
+    if (try c.field("expand_multi_branch_if")).ok() is .Some(v) {
+        cfg.expand_multi_branch_if = v.as_bool()?
+    }
+    if (try c.field("struct_lit_multiline_fields")).ok() is .Some(v) {
+        cfg.struct_lit_multiline_fields = v.as_u64()?
+    }
+    if (try c.field("decl_multiline_members")).ok() is .Some(v) {
+        cfg.decl_multiline_members = v.as_u64()?
+    }
+    if (try c.field("strip_semicolons")).ok() is .Some(v) {
+        cfg.strip_semicolons = v.as_bool()?
+    }
+    if (try c.field("trailing_comma")).ok() is .Some(v) {
+        cfg.trailing_comma = v.as_bool()?
+    }
+    cfg
+}

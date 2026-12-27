@@ -1,0 +1,108 @@
+/// Unit, idempotency, and real-world formatting tests for `blood-fmt`.
+namespace blood_fmt
+
+priv fn check_idempotent(src: str) -> str {
+    let first = format_source(src, Config.default())
+    let second = format_source(first, Config.default())
+    assert first == second
+    first
+}
+
+test "semicolon-chained block expands vertically and drops semicolons" {
+    let src = "namespace demo;\n\npub fn reset(mut s: State) { s.a = 1; s.b = 2; s.c = 3; }\n"
+    let out = check_idempotent(src)
+    let expected = "namespace demo\n\npub fn reset(mut s: State) {\n    s.a = 1\n    s.b = 2\n    s.c = 3\n}\n"
+    assert out == expected
+}
+
+test "multi-branch inline if-else-if expands vertically" {
+    let src = "fn classify(x: i64) -> str {\n    if x < 0 { \"neg\" } else if x == 0 { \"zero\" } else { \"pos\" }\n}\n"
+    let out = check_idempotent(src)
+    assert out.contains("if x < 0 {\n")
+    assert out.contains("} else if x == 0 {\n")
+    assert out.contains("} else {\n")
+}
+
+test "short inline value if-else stays compact" {
+    let src = "fn lesser(a: u64, b: u64) -> u64 {\n    let m = if a < b { a } else { b }\n    m\n}\n"
+    let out = check_idempotent(src)
+    assert out.contains("let m = if a < b { a } else { b }\n")
+}
+
+test "dense match arm block from real reducer expands cleanly" {
+    let src = "fn step(mut s: State, action: Action) {\n    match action {\n        .TermsSaved(list) => { s.saved = list; if s.open { refill(mut s) } }\n        .FullPanel => s.full = !s.full\n    }\n}\n"
+    let out = check_idempotent(src)
+    assert out.contains(".TermsSaved(list) => {\n")
+    assert out.contains("s.saved = list\n")
+    assert out.contains("if s.open {\n")
+    assert out.contains(".FullPanel => s.full = !s.full\n")
+}
+
+test "struct literal with 3+ fields expands vertically while 2-field stays compact" {
+    let src = "fn build() {\n    let p = Pos { line: 0, col: 1 }\n    let s = Summary { bytes: 1, chars: 2, lines: 3, utf16: 4 }\n}\n"
+    let out = check_idempotent(src)
+    assert out.contains("let p = Pos { line: 0, col: 1 }\n")
+    assert out.contains("let s = Summary {\n")
+    assert out.contains("        bytes: 1\n")
+    assert out.contains("        utf16: 4\n")
+}
+
+test "generics vs comparison spacing is accurate" {
+    let src = "pub fn pick<T: Copy + Eq>(xs: Vec<T>, n: u64) -> Option<T> {\n    if xs.len() < n && n > 0 {\n        return .None\n    }\n    .Some(xs[0])\n}\n"
+    let out = check_idempotent(src)
+    assert out.contains("pub fn pick<T: Copy + Eq>(xs: Vec<T>, n: u64) -> Option<T> {\n")
+    assert out.contains("if xs.len() < n && n > 0 {\n")
+    assert out.contains("return .None\n")
+    assert out.contains(".Some(xs[0])\n")
+}
+
+test "tagged byte strings, raw strings, and interpolated strings stay intact" {
+    let src = "fn strings(name: str, x: u64) -> str {\n    let tag = b\"Workspace\"\n    let raw = r#\"hello \"world\"\"#\n    \"hi $$name ($${x + 1})\"\n}\n"
+    let out = check_idempotent(src)
+    assert out.contains("let tag = b\"Workspace\"\n")
+    assert out.contains("let raw = r#\"hello \"world\"\"#\n")
+    assert out.contains("\"hi $$name ($${x + 1})\"\n")
+}
+
+test "array repeat semicolon is preserved inside brackets" {
+    let src = "fn zeros() -> [u8; 32] {\n    [0; 32]\n}\n"
+    let out = check_idempotent(src)
+    assert out.contains("[u8; 32]")
+    assert out.contains("[0; 32]")
+}
+
+test "comments and blood-fmt off directives are preserved" {
+    let src = "/// Doc stays attached.\npub fn demo() {\n    // Standalone comment\n    let x = 1 // trailing comment\n    // blood-fmt: off\n    let   ugly  =   1;   let   y = 2;\n    // blood-fmt: on\n    x\n}\n"
+    let out = check_idempotent(src)
+    assert out.contains("/// Doc stays attached.\npub fn demo() {\n")
+    assert out.contains("// Standalone comment\n")
+    assert out.contains("let x = 1 // trailing comment\n")
+    assert out.contains("let   ugly  =   1;   let   y = 2;\n")
+}
+
+test "long boolean chain wraps vertically at logical operators" {
+    let src = "fn check(a: bool, b: bool, c: bool, d: bool) -> bool {\n    if alpha_condition(a) && beta_condition(b) && gamma_condition(c) && delta_condition(d) && epsilon_condition(a) && zeta_condition(b) {\n        return true\n    }\n    false\n}\n"
+    let out = check_idempotent(src)
+    assert out.contains("\n        && ")
+}
+
+test "config parses blood-fmt.json" {
+    let cfg = Config.from_json("{\"max_width\": 88, \"indent_width\": 2, \"struct_lit_multiline_fields\": 2}")?
+    assert cfg.max_width == 88
+    assert cfg.indent_width == 2
+    assert cfg.struct_lit_multiline_fields == 2
+}
+
+test "if with leading-dot enum pattern before block expands as block not struct literal" {
+    let src = "fn demo(mut s: State) {\n    if s.palette is .Some(p) && p.mode is .Terminals { refill(mut s) }\n}\n"
+    let out = check_idempotent(src)
+    assert out.contains("if s.palette is .Some(p) && p.mode is .Terminals {\n        refill(mut s)\n    }\n")
+}
+
+test "unified diff reports changed lines cleanly" {
+    let d = unified_diff("demo.blood", "let a = 1; let b = 2\n", "let a = 1\nlet b = 2\n")
+    assert d.contains("--- a/demo.blood\n")
+    assert d.contains("+++ b/demo.blood\n")
+    assert d.contains("-let a = 1; let b = 2\n")
+    assert d.contains("+let a = 1\n")
+}
